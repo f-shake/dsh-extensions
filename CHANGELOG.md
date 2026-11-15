@@ -39,6 +39,31 @@
 
 ---
 
+## 2026-11-14 · 新技能 screenshot-triage：截图目录逐张识图后搬进 .deleted
+
+**部件**：`skills/screenshot-triage`（`SKILL.md`、`scripts/inventory.ps1`、`scripts/aggregate.ps1`、`scripts/report.ps1`、`scripts/triage.ps1`、`scripts/tests/test-triage.ps1`）
+
+**变了什么**
+
+- 新增技能：清点截图目录 → 按时间簇/机器/来源窗口分组 → 子智能体**逐张识图**判定
+  （A 调试求助 / B 汇报界面 / C 需留存 / D 无关 / E 无法判断 → trash / keep / uncertain）→
+  只把 `trash` 搬进 `<目录>\.deleted\<批次>\`，写 `manifest.json` 与 `audit.jsonl`，可 `-Mode restore` 原样还原。
+- **清理范围硬限定为 A/B**：`-AllowCategory` 默认 `@('A','B')`，C/D/E 即使标 `trash` 也被
+  `SKIP_CATEGORY` 拒绝。起因是首次实跑把一张 B 站视频截帧判成 D 却照样搬走——判断私人截图有没有
+  价值不该由本技能做。
+- 安全默认：`triage.ps1` 不加 `-Apply` 只演练；`uncertain`/`keep` 默认不动；
+  路径越权（move 与 restore 两侧）与非法 verdict/category 都被拒。`.deleted` 恒在被清目录之下，
+  该目录内部搬移不涉及跨盘，所以没有、也不需要跨盘开关。`inventory.ps1` 只读元数据，不触发 OneDrive 占位文件下载。
+- 单测 45 项（自造样本跑全链路，含重复 Apply 不冲 manifest、dry-run 不落盘、还原回原路径、
+  D/C/E 类被拒、缺 category 与「B（汇报）」这类非单字母被拒、`-AllowCategory` 显式放行、
+  `-Names` 逗号串局部还原、`-Force` 还原同名文件（含子目录、同一秒多份）、
+  restore 拒绝清单里的越界路径、无标题段文件名仍解析机器名、`-IncludeDeleted` 覆盖 `.deleted` 批次、
+  报告按日期分组并单列不搬项）。
+
+**要动手**：无需重启。本机已用目录联接挂到 `~/.dsh/skills/screenshot-triage`，新开一轮即出现在 catalog；
+其他机器上 `.\scripts\sync-skills.ps1` 或手动建 junction 后生效。
+
+---
 
 ## 2026-11-14 · typo-proof：候选卡片常开、四个复制按钮、同位置合并
 
