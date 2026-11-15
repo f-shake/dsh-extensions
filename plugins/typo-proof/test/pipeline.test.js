@@ -344,6 +344,68 @@ test("pipeline：同一处两种改法跑完一整轮，面板/报告/CSV 都只
   assert.match(csv, /"底（分歧→得）"/, "CSV 的备选改法列要带上复核落点");
 });
 
+/**
+ * 固定改法的假模型：把「睡的」改成指定字。
+ * 用来判断缓存里到底存的是哪一次运行的结果，而不只是「采样被调了几次」。
+ * @param {string} word - 改成哪个字。
+ * @returns {object} 假客户端。
+ */
+function fixedClient(word) {
+  const client = {
+    sampleCalls: 0,
+    reviewCalls: 0,
+    async complete({ messages }) {
+      const text = messages[0].content[0].text;
+      const marker = "要校对的一句：";
+      const fromReview = text.lastIndexOf(marker);
+      if (fromReview >= 0) client.reviewCalls += 1;
+      else client.sampleCalls += 1;
+      const sentence =
+        fromReview >= 0
+          ? text.slice(fromReview + marker.length).split("\n")[0]
+          : text.split("\n").filter((line) => line.trim() !== "").at(-1);
+      return sentence.replace("睡的", word);
+    },
+  };
+  return client;
+}
+
+test("pipeline：refresh 跳过读缓存，并且把新结果写回缓存", async () => {
+  const { dir, file } = await fixture();
+  const cacheDir = join(dir, "cache");
+  // 第一次：缓存里存下「得」。
+  await runCheck({ file, llm: fixedClient("睡得"), cache: createCache({ dir: cacheDir }), localModel: "m", minHanzi: 8 });
+
+  // 第二次带 refresh、这次模型给「底」：不能读旧缓存，而且必须把新结果写回去。
+  const second = fixedClient("睡底");
+  const refreshed = await runCheck({ file, llm: second, cache: createCache({ dir: cacheDir }), localModel: "m", minHanzi: 8, refresh: true });
+  assert.ok(second.sampleCalls > 0, "refresh 时不能再从缓存拿结果");
+  assert.equal(refreshed.candidates[0].sugg, "底");
+
+  // 第三次不带 refresh：命中的必须是第二次写回的「底」。
+  // 只把采样次数当断言的写法在这里会漏掉「refresh 不写回」——那样第三次仍会拿到第一次的「得」。
+  const third = fixedClient("睡得");
+  const cached = await runCheck({ file, llm: third, cache: createCache({ dir: cacheDir }), localModel: "m", minHanzi: 8 });
+  assert.equal(third.sampleCalls, 0, "第三次应当全部命中缓存");
+  assert.equal(cached.candidates[0].sugg, "底", "缓存里该是 refresh 那一次的结果，不是第一次的");
+});
+
+test("pipeline：任务层的 refresh 一路传到管线", async () => {
+  const { dir, file } = await fixture();
+  const cacheDir = join(dir, "cache");
+  const jobs = createJobStore();
+  const options = { file, minHanzi: 8, samples: 3, concurrency: 1, reviewConcurrency: 1, models: { local: "m", review: "r" } };
+
+  // 先跑一次把缓存填上。
+  await jobs.start({ ...options, llm: fixedClient("睡得"), cache: createCache({ dir: cacheDir }) }).promise;
+
+  const again = fixedClient("睡得");
+  const job = jobs.start({ ...options, llm: again, cache: createCache({ dir: cacheDir }), refresh: true });
+  await job.promise;
+  assert.ok(again.sampleCalls > 0, "createJobStore.start 要把 refresh 传进 runCheck");
+});
+
+
 test("pipeline：暂停后不再推进，恢复后跑完", async () => {
   const { file, cache } = await fixture();
   const jobs = createJobStore();

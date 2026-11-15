@@ -189,6 +189,8 @@ export function createJobStore() {
       llm: task.llm,
       reviewLlm: task.reviewLlm,
       cache: task.cache,
+      // 面板点「重新检查」时带上，管线据此跳过读缓存。
+      refresh: task.refresh === true,
       minHanzi: task.minHanzi,
       samples: task.samples,
       concurrency: task.concurrency,
@@ -515,7 +517,7 @@ export function createHandlers(deps) {
         }
         try {
           // start 是 async 的（要先校验配置），必须等它，否则拿到的是 Promise 不是任务。
-          const job = await start({ file: typeof body.file === "string" ? body.file : "" });
+          const job = await start({ file: typeof body.file === "string" ? body.file : "", refresh: body.refresh === true });
           return sendJson(res, 200, { ok: true, jobId: job.id });
         } catch (error) {
           const status = error?.code === "busy" ? 409 : 400;
@@ -652,6 +654,7 @@ export function apply(ctx, rawConfig) {
       llm: localClient,
       reviewLlm: reviewClient,
       cache: cacheFor(file, config),
+      refresh: options.refresh === true,
       minHanzi: Number.isFinite(Number(options.minHanzi)) ? Number(options.minHanzi) : config.minHanzi,
       samples: config.samples,
       concurrency: config.concurrency,

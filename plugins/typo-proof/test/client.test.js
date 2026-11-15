@@ -91,7 +91,7 @@ globalThis.document = {
 
 await import("../client.js");
 const plugin = globalThis.__typoProofModule.factory((name) => (name === "react" ? FAKE_REACT : undefined));
-const { normalizeState, itemKey, viewOf, dirOf, copyPayload, ensureStyle } = plugin.__test;
+const { normalizeState, itemKey, viewOf, dirOf, copyPayload, ensureStyle, createHttpSource } = plugin.__test;
 const { ToolCard, SettingsForm, IssueRow } = plugin.__components;
 // 合并后的候选长什么样、说明怎么拼，由宿主实现；卡片用例用它喂数据，避免两边各写一份。
 const { toItems } = await import("../index.js");
@@ -375,6 +375,26 @@ test("client：点四个复制按钮，各自把对应那段交给剪贴板", as
   }
 });
 
+test("client：重新检查要带 refresh=true，普通开始检查不带", async () => {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  try {
+    const source = createHttpSource({ statusUrl: "/typo-proof/status", actionUrl: "/typo-proof/action" });
+    await source.start({ file: "C:/a.docx", refresh: true });
+    await source.start({ file: "C:/a.docx" });
+    await source.start();
+    assert.deepEqual(calls[0].body, { action: "start", file: "C:/a.docx", refresh: true });
+    assert.deepEqual(calls[1].body, { action: "start", file: "C:/a.docx", refresh: false });
+    assert.deepEqual(calls[2].body, { action: "start", file: "", refresh: false }, "不传 payload 也不能带出 undefined");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("client：样式表在插件重载后整份换掉，旧规则不会留在页面上", () => {
   // 模拟「上一次加载插进去的样式还在」：热重载时 ensureStyle 必须换内容而不是直接返回。
   styleNodes.set("typo-proof", { textContent: ".tp-old-rule{color:red}" });
@@ -389,4 +409,5 @@ test("client：样式表在插件重载后整份换掉，旧规则不会留在�
   ensureStyle();
   assert.match(styleNodes.get("typo-proof").textContent, /\.tp-issue-body/);
 });
+
 

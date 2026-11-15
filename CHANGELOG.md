@@ -26,6 +26,20 @@
 
 ---
 
+## 2026-11-14 · typo-proof：重新检查不再拿缓存交差
+
+**部件**：`plugins/typo-proof`（`client.js`、`index.js`、`lib/pipeline.js`、`README.md`）
+
+**变了什么**
+
+- 面板底部 “重新检查” 现在跳过读缓存、真的重新采样一遍；结果照常写回，不删也不清空其它条目。
+- “开始检查”（空态那一步）与出错后的 “再试一次” 仍走缓存，方便中断后续跑。
+
+**要动手**：重启 dsh（服务端行动作与管线都动了）。
+
+---
+
+
 ## 2026-11-14 · typo-proof：候选卡片常开、四个复制按钮、同位置合并
 
 **部件**：`plugins/typo-proof`（`client.js`、`lib/pipeline.js`、`index.js`、`README.md`）

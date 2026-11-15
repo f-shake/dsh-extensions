@@ -321,8 +321,15 @@ window.__ModuleLoader__.load({
         subscribe() {
           return () => {};
         },
-        /** @param {{ file?: string }} [payload] - 要检查的文件。 */
-        start: (payload) => send('start', { file: typeof payload?.file === 'string' ? payload.file : '' }),
+        /**
+         * 开始一次检查。
+         * @param {{ file?: string, refresh?: boolean }} [payload] - `refresh` 为真时服务端跳过读缓存。
+         */
+        start: (payload) =>
+          send('start', {
+            file: typeof payload?.file === 'string' ? payload.file : '',
+            refresh: payload?.refresh === true,
+          }),
         pause: () => send('pause'),
         resume: () => send('resume'),
         stop: () => send('stop'),
@@ -1278,12 +1285,14 @@ window.__ModuleLoader__.load({
 
       /**
        * 开始一次检查。文件用输入框里那个；重试时也用它。
+       * @param {boolean} [useCache] - 传 false 表示「重新检查」：跳过读缓存，真的重采样一遍。
        */
-      function onStart() {
+      function onStart(useCache = true) {
         setForceEmpty(false);
         if (typeof source.start !== 'function') return;
         const file = filePath.trim();
-        Promise.resolve(source.start(file === '' ? undefined : { file }))
+        const payload = { ...(file === '' ? {} : { file }), refresh: useCache === false };
+        Promise.resolve(source.start(payload))
           .then(refresh)
           .catch((error) => setFailure({ message: String(error?.message ?? error), code: error?.code ?? 'unknown' }));
       }
@@ -1400,7 +1409,8 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'tp-actions' },
-            h('button', { type: 'button', className: 'tp-btn', onClick: onStart }, '再试一次'),
+            // 失败重试要接着上次的进度走：已经跑完的句子在缓存里，跳过缓存等于从头再来。
+            h('button', { type: 'button', className: 'tp-btn', onClick: () => onStart() }, '再试一次'),
             h('button', { type: 'button', className: 'tp-btn', onClick: refresh }, '刷新状态'),
           ),
         );
@@ -1413,7 +1423,7 @@ window.__ModuleLoader__.load({
             state: forceEmpty ? { ...state, segments: 0, hanzi: 0 } : state,
             filePath,
             onChangeFile: setFilePath,
-            onStart,
+            onStart: () => onStart(),
             onBrowse: () => openPicker(filePath),
           }),
         );
@@ -1439,7 +1449,8 @@ window.__ModuleLoader__.load({
               '换文件',
             )
           : null,
-        done ? h('button', { type: 'button', className: 'tp-link', onClick: onStart }, '重新检查') : null,
+        // 「重新检查」不能拿上次的采样结果交差：跳过读缓存，真的再看一遍。
+        done ? h('button', { type: 'button', className: 'tp-link', title: '重新采样，不读上次的缓存', onClick: () => onStart(false) }, '重新检查') : null,
         h('span', { className: 'tp-foot-note' }, '修订只写进副本，原文件不改'),
         h(
           'button',

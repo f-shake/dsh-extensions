@@ -149,6 +149,84 @@ ${source}
   results.fallbackValues = areaValues;
   results.fallbackExecCalls = execCalls;
 
+  // 面板底部那两个入口：结果态点「重新检查」必须带 refresh=true，
+  // 空态点「开始检查」必须不带（走缓存）。单测只测到请求体那一端，这里是按钮到 payload 的整跳。
+  const payloads = [];
+  const makeSource = (state) => ({
+    kind: 'fake',
+    read: async () => state,
+    subscribe: () => () => {},
+    start: (payload) => {
+      payloads.push(payload);
+      return Promise.resolve();
+    },
+  });
+  const doneState = {
+    status: 'done',
+    file: '2015.docx',
+    segments: 3,
+    hanzi: 40,
+    items: [
+      {
+        id: 'p-1',
+        seg: 1,
+        prev: '',
+        original: '那时候我回复贴子。',
+        corrected: '那时候我回复帖子。',
+        next: '',
+        hits: 3,
+        state: 'confirmed',
+        note: '',
+        samples: ['那时候我回复帖子。'],
+      },
+    ],
+    progress: { localDone: 3, localTotal: 3, reviewDone: 1, reviewTotal: 1 },
+    downloadUrl: '/typo-proof/download?job=x',
+    csvUrl: '/typo-proof/csv?job=x',
+  };
+
+  const doneHost = document.createElement('div');
+  document.body.appendChild(doneHost);
+  ReactDOM.createRoot(doneHost).render(React.createElement(plugin.__components.PanelBody, { source: makeSource(doneState) }));
+  await frame();
+  await frame();
+  await frame();
+
+  const again = [...doneHost.querySelectorAll('.tp-link')].find((node) => node.textContent.trim() === '重新检查');
+  results.panelHasRetry = again !== undefined;
+  if (again !== undefined) {
+    again.click();
+    await frame();
+  }
+  results.retryPayload = payloads[0] ?? null;
+
+  const idleState = {
+    status: 'idle',
+    file: '',
+    // 空态的主按钮在文件路径为空时是禁用的，必须给一个路径才点得动。
+    filePath: 'C:/x/2015.docx',
+    segments: 0,
+    hanzi: 0,
+    items: [],
+    progress: {},
+    downloadUrl: '',
+    csvUrl: '',
+  };
+  const idleHost = document.createElement('div');
+  document.body.appendChild(idleHost);
+  ReactDOM.createRoot(idleHost).render(React.createElement(plugin.__components.PanelBody, { source: makeSource(idleState) }));
+  await frame();
+  await frame();
+  await frame();
+
+  const startButton = idleHost.querySelector('.tp-btn[data-variant="primary"]');
+  results.panelHasStart = startButton !== null;
+  if (startButton !== null) {
+    startButton.click();
+    await frame();
+  }
+  results.startPayload = payloads[1] ?? null;
+
   document.title = 'RESULT ' + JSON.stringify(results);
 })().catch((error) => {
   document.title = 'ERROR ' + String((error && error.message) || error);
@@ -287,6 +365,10 @@ check(same(seen.clipboardWrites, [ITEM.original, ITEM.corrected, '贴', '帖']),
 check(seen.copiedHint === true, '复制成功没有给「已复制」提示');
 check(same(seen.fallbackValues, ['帖']), `兜底路径没拿到正字：${JSON.stringify(seen.fallbackValues)}`);
 check(seen.fallbackExecCalls > 0, '没有 navigator.clipboard 时没走 execCommand 兜底');
+check(seen.panelHasRetry === true, '结果态面板里找不到「重新检查」');
+check(seen.retryPayload !== null && seen.retryPayload.refresh === true, `「重新检查」没带 refresh=true：${JSON.stringify(seen.retryPayload)}`);
+check(seen.panelHasStart === true, '空态面板里找不到「开始检查」');
+check(seen.startPayload !== null && seen.startPayload.refresh === false, `「开始检查」不该带 refresh：${JSON.stringify(seen.startPayload)}`);
 
 if (failures.length > 0) {
   console.error('交互自检未通过：');
@@ -300,3 +382,4 @@ console.log(`  卡片常开（无整卡折叠），按钮：${seen.buttons.join(
 console.log('  内部折叠默认关，点一下能开');
 console.log(`  clipboard 收到：${JSON.stringify(seen.clipboardWrites)}`);
 console.log(`  兜底路径收到：${JSON.stringify(seen.fallbackValues)}（execCommand 调用 ${seen.fallbackExecCalls} 次）`);
+console.log(`  「重新检查」payload：${JSON.stringify(seen.retryPayload)}；「开始检查」payload：${JSON.stringify(seen.startPayload)}`);

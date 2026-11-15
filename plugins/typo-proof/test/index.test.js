@@ -241,6 +241,25 @@ test("host：/action start 会等 async 的 start，失败时把原因回给面�
   assert.equal(statusRes.payload.status, "idle");
 });
 
+test("host：/action start 把「重新检查」的 refresh 透传下去", async () => {
+  const jobs = { current: () => null, byId: () => null, pause: () => false, resume: () => false, stop: () => false };
+  const configFor = async () => normalizeConfig({});
+  const seen = [];
+  const handlers = createHandlers({
+    jobs,
+    configFor,
+    start: async (options) => {
+      seen.push(options);
+      return { id: "job-10" };
+    },
+  });
+
+  await handlers(fakeReq("POST", "/typo-proof/action", { action: "start", refresh: true }), fakeRes());
+  await handlers(fakeReq("POST", "/typo-proof/action", { action: "start", file: "C:/a.docx" }), fakeRes());
+  assert.equal(seen[0].refresh, true, "面板点重新检查时要带上 refresh");
+  assert.equal(seen[1].refresh, false, "普通开始检查沿用缓存");
+});
+
 test("host：面板存的空串不覆盖 Loader 里的默认值", () => {
   const loader = { file: "C:/日记/2011~2014.docx", localProvider: "qwen-4b", localModel: "qwen3.5_4b", reviewProvider: "deepseek-official", reviewModel: "deepseek-flash" };
   // 旧版面板曾把空文件路径写进 settings.json，结果配置里的 docx 被静默清空。

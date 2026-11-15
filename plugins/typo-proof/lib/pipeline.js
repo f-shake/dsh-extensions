@@ -251,6 +251,9 @@ export async function runCheck(options) {
   // 只给一个客户端的话，配置里的 reviewModel 永远不会被调用，盲复核就成了本地模型自审。
   const reviewClient = options.reviewLlm ?? client;
   const cache = options.cache;
+  // 「重新检查」要真的再看一遍，就不能拿上次的采样结果交差：
+  // 读缓存跳过，但结果照样写回，下次「开始检查」还能接着用。
+  const refresh = options.refresh === true;
   const samples = Number.isFinite(options.samples) ? Number(options.samples) : 3;
   const minHanzi = Number.isFinite(options.minHanzi) ? Number(options.minHanzi) : 8;
   const concurrency = Number.isFinite(options.concurrency) ? Number(options.concurrency) : 3;
@@ -291,7 +294,7 @@ export async function runCheck(options) {
     await gate();
     // samples 要进键：改成 5 次之后命中 3 次的旧缓存，票数与报告口径都会错。
       const key = cacheKey({ model: `${localModel}#${samples}`, promptVersion: PROMPT_VERSION, text: sentence.text });
-    const cached = await cache.get(key);
+    const cached = refresh === true ? null : await cache.get(key);
     let outputs = cached !== null && Array.isArray(cached.outputs) ? cached.outputs : null;
 
     if (outputs === null) {
