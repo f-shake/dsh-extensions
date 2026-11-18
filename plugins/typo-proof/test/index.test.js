@@ -299,6 +299,7 @@ test("host：/config 能读能写，写坏了给可读错误；/providers 给结
   await handlers(fakeReq("GET", "/typo-proof/config"), read);
   assert.equal(read.status, 200);
   assert.equal(read.payload.config.file, "C:/日记/a.docx");
+  assert.equal(read.payload.config.minVotes, 2, "GET 要把进复核门槛一起带出去，否则面板保存时会被默认值覆盖");
   assert.equal(read.payload.settingsPath, "C:/用户/settings.json");
 
   const rejected = fakeRes();

@@ -973,6 +973,7 @@ window.__ModuleLoader__.load({
         reviewModel: String(config.reviewModel ?? ''),
         minHanzi: String(config.minHanzi ?? 8),
         samples: String(config.samples ?? 3),
+        minVotes: String(config.minVotes ?? 2),
         concurrency: String(config.concurrency ?? 3),
         checkReplace: config.checkReplace !== false,
         checkInsert: config.checkInsert !== false,
@@ -1055,6 +1056,7 @@ window.__ModuleLoader__.load({
           reviewModel: draft.reviewModel.trim(),
           minHanzi: Number(draft.minHanzi),
           samples: Number(draft.samples),
+          minVotes: Number(draft.minVotes),
           concurrency: Number(draft.concurrency),
           checkReplace: draft.checkReplace !== false,
           checkInsert: draft.checkInsert !== false,
@@ -1094,6 +1096,7 @@ window.__ModuleLoader__.load({
             { className: 'tp-row' },
             h('div', { className: 'tp-field' }, h('label', null, '最小汉字数'), h('input', { ...text('minHanzi'), type: 'number', min: 1, max: 100 })),
             h('div', { className: 'tp-field' }, h('label', null, '每句采样次数'), h('input', { ...text('samples'), type: 'number', min: 1, max: 10 })),
+            h('div', { className: 'tp-field' }, h('label', null, '进复核所需改动次数'), h('input', { ...text('minVotes'), type: 'number', min: 1, max: 10, title: '进复核所需的最少改动次数；超过有效上限（采样次数减 1，至少 1）时按上限算' })),
           ),
           h('div', { className: 'tp-field' }, h('label', null, '本地并发'), h('input', { ...text('concurrency'), type: 'number', min: 1, max: 16 })),
           h(

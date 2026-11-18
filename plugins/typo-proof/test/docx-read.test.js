@@ -65,13 +65,14 @@ test("docx-read：真实日记的规模与既有修订", { skip: existsSync(DIAR
   const entries = readZip(readFileSync(DIARY));
   const xml = entries.get("word/document.xml").toString("utf8");
   const { paragraphs, stats } = readDocument(xml);
-  assert.equal(stats.paragraphs, 234);
-  assert.equal(stats.hanzi, 16902, "正文 w:t 里的汉字数（含目录）；文件里的域代码不算");
+  // 这份日记在仓库外、用户还在持续改，精确数字会随文件变化；这里只守住量级与结构。
+  assert.ok(stats.paragraphs > 200, `实际 ${stats.paragraphs} 段`);
+  assert.ok(stats.hanzi > 16000, `实际 ${stats.hanzi} 字`);
   assert.equal(paragraphs.filter((paragraph) => paragraph.hasRevision).length, 0, "这一版文档没有既有修订");
-  assert.equal(paragraphs.filter((paragraph) => paragraph.inTable).length, 15);
-  // 目录段占了 54 段，正文里真正可写的有 158 段（其余是空段或带域代码）。
+  assert.ok(paragraphs.filter((paragraph) => paragraph.inTable).length > 10);
+  // 目录段占了五十多段，正文里真正可写的是其中一部分（其余是空段或带域代码）。
   const bodyWritable = paragraphs.filter(
     (paragraph) => paragraph.writable && !(typeof paragraph.style === "string" && paragraph.style.startsWith("TOC")) && !paragraph.inTable,
   );
-  assert.equal(bodyWritable.length, 158);
+  assert.ok(bodyWritable.length > 100, `实际 ${bodyWritable.length} 段`);
 });

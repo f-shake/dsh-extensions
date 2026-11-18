@@ -22,6 +22,7 @@ export const inject = ["tools"];
 const ROUTE_PREFIX = "/typo-proof";
 const DEFAULT_MIN_HANZI = 8;
 const DEFAULT_SAMPLES = 3;
+const DEFAULT_MIN_VOTES = 2;
 const DEFAULT_CONCURRENCY = 3;
 const DEFAULT_REVIEW_CONCURRENCY = 2;
 
@@ -41,6 +42,7 @@ export function normalizeConfig(raw) {
     reviewModel: typeof source.reviewModel === "string" ? source.reviewModel : "",
     minHanzi: number(source.minHanzi, DEFAULT_MIN_HANZI, 1),
     samples: number(source.samples, DEFAULT_SAMPLES, 1),
+    minVotes: number(source.minVotes, DEFAULT_MIN_VOTES, 1),
     concurrency: number(source.concurrency, DEFAULT_CONCURRENCY, 1),
     reviewConcurrency: number(source.reviewConcurrency, DEFAULT_REVIEW_CONCURRENCY, 1),
     // 四类检查默认全开；显式存 false 才关。
@@ -205,6 +207,7 @@ export function createJobStore() {
       refresh: task.refresh === true,
       minHanzi: task.minHanzi,
       samples: task.samples,
+      minVotes: task.minVotes,
       concurrency: task.concurrency,
       reviewConcurrency: task.reviewConcurrency,
       checks: task.checks,
@@ -482,6 +485,7 @@ export function createHandlers(deps) {
           reviewModel: config.reviewModel,
           minHanzi: config.minHanzi,
           samples: config.samples,
+          minVotes: config.minVotes,
           concurrency: config.concurrency,
           checkReplace: config.checkReplace,
           checkInsert: config.checkInsert,
@@ -673,6 +677,7 @@ export function apply(ctx, rawConfig) {
       refresh: options.refresh === true,
       minHanzi: Number.isFinite(Number(options.minHanzi)) ? Number(options.minHanzi) : config.minHanzi,
       samples: config.samples,
+      minVotes: Number.isFinite(Number(options.minVotes)) ? Number(options.minVotes) : config.minVotes,
       concurrency: config.concurrency,
       reviewConcurrency: config.reviewConcurrency,
       checks: {
@@ -701,6 +706,7 @@ export function apply(ctx, rawConfig) {
           properties: {
             file: { type: "string", description: "docx 的绝对路径；不传就用插件配置里的 file" },
             minHanzi: { type: "number", description: "句子里少于这么多汉字就不检，默认 8" },
+            minVotes: { type: "number", description: "进复核所需的改动次数，1 到有效上限（采样次数减 1，至少 1），默认 2" },
             checkReplace: { type: "boolean", description: "查错别字（单字替换），默认 true" },
             checkInsert: { type: "boolean", description: "查漏字（补一个字，最多三个），默认 true" },
             checkDelete: { type: "boolean", description: "查多字（删一个字，最多三个），默认 true" },
@@ -757,6 +763,7 @@ export function apply(ctx, rawConfig) {
           const job = await start({
             file: typeof args?.file === "string" ? args.file : "",
             minHanzi: args?.minHanzi,
+            minVotes: args?.minVotes,
             checks: {
               replace: args?.checkReplace,
               insert: args?.checkInsert,

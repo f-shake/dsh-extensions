@@ -144,6 +144,46 @@ test("candidates：一次采样改动超过 5 处作废（相似度还没跌破�
   assert.equal(result.reason, "too-many-edits");
 });
 
+test("candidates：门槛提到 3 时，四次采样里只有两次改的不进复核", () => {
+  const { candidates, changedVotes } = buildCandidates(
+    SENTENCE,
+    [
+      "我睡得很晚，他也睡的很晚。",
+      "我睡得很晚，他也睡的很晚。",
+      "我睡的很晚，他也睡的很晚。",
+      "我睡的很晚，他也睡的很晚。",
+    ],
+    { minVotes: 3 },
+  );
+  assert.equal(changedVotes, 2);
+  assert.deepEqual(candidates, []);
+});
+
+test("candidates：门槛配 1 时，一次改动也进复核", () => {
+  const { candidates } = buildCandidates(
+    SENTENCE,
+    ["我睡得很晚，他也睡的很晚。", "我睡的很晚，他也睡的很晚。", "我睡的很晚，他也睡的很晚。"],
+    { minVotes: 1 },
+  );
+  assert.deepEqual(candidates, [{ kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 1 }]);
+});
+
+test("candidates：门槛不会超过「采样次数 − 1」", () => {
+  // 三次采样配 9：实际按 2 票要求，不会变成永远 0 条。
+  const { candidates } = buildCandidates(
+    SENTENCE,
+    ["我睡得很晚，他也睡的很晚。", "我睡得很晚，他也睡的很晚。", "我睡的很晚，他也睡的很晚。"],
+    { minVotes: 9 },
+  );
+  assert.equal(candidates.length, 1);
+});
+
+test("candidates：采样两次时门槛只能是 1（m-1 上限的必然结果）", () => {
+  // 两次采样要求两次全改等于没有容错，所以 m=2 时 n 只能是 1。
+  const { candidates } = buildCandidates(SENTENCE, ["我睡得很晚，他也睡的很晚。", "我睡的很晚，他也睡的很晚。"]);
+  assert.deepEqual(candidates, [{ kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 1 }]);
+});
+
 test("candidates：只采样一次时门槛跟着降，不能永远 0 条", () => {
   // 门槛恒为 2 的话，samples=1 永远是「这本没有错别字」——比不检查更误导。
   const { candidates, changedVotes } = buildCandidates(SENTENCE, ["我睡得很晚，他也睡的很晚。"]);

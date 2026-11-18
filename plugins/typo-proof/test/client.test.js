@@ -174,6 +174,7 @@ test("client：设置表单带着当前值打开，保存时把数字真的转�
       minHanzi: 9,
       samples: 3,
       concurrency: 4,
+      minVotes: 1,
     },
     providers: [{ id: "lmstudio", models: ["qwen3-4b", "qwen3-8b"] }, { id: "deepseek-official", models: ["deepseek-flash"] }],
     error: "",
@@ -194,6 +195,8 @@ test("client：设置表单带着当前值打开，保存时把数字真的转�
   assert.equal(fileInput, undefined, "设置里不该再有 docx 路径输入框");
   const minHanzi = inputs.find((node) => node.props.type === "number" && node.props.value === "9");
   assert.ok(minHanzi !== undefined, "数字字段要带当前值");
+  const minVotes = inputs.find((node) => node.props.type === "number" && node.props.value === "1");
+  assert.ok(minVotes !== undefined, "进复核门槛要带当前值（非默认的 1，才能证明 GET→表单 没串键）");
 
   // 模型做成下拉：选项来自模型栏，用户不用手打。这里断言候选真的进了页面。
   const options = nodesOf(tree)
@@ -215,6 +218,7 @@ test("client：设置表单带着当前值打开，保存时把数字真的转�
     reviewModel: "deepseek-flash",
     minHanzi: 9,
     samples: 3,
+    minVotes: 1,
     concurrency: 4,
     checkReplace: true,
     checkInsert: true,

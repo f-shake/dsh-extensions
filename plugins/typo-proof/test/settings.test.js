@@ -74,6 +74,12 @@ test("settings：非法值不落盘", async () => {
   assert.deepEqual(await readSettings(path), {}, "被拒绝的保存不该留下任何东西");
 });
 
+test("settings：minVotes 只收 1 到 10 的整数", () => {
+  assert.equal(validateSettings({ minVotes: 0 }).ok, false);
+  assert.equal(validateSettings({ minVotes: 1.5 }).ok, false);
+  assert.deepEqual(validateSettings({ minVotes: 1 }).value, { minVotes: 1 });
+});
+
 test("settings：检查项开关只收布尔值，存下来的是真布尔", () => {
   const bad = validateSettings({ checkFormat: "是的" });
   assert.equal(bad.ok, false);

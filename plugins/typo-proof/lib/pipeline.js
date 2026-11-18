@@ -326,6 +326,7 @@ export async function runCheck(options) {
   // 读缓存跳过，但结果照样写回，下次「开始检查」还能接着用。
   const refresh = options.refresh === true;
   const samples = Number.isFinite(options.samples) ? Number(options.samples) : 3;
+  const minVotes = Number.isFinite(options.minVotes) ? Number(options.minVotes) : 2;
   const minHanzi = Number.isFinite(options.minHanzi) ? Number(options.minHanzi) : 8;
   const checks = {
     replace: options.checks?.replace !== false,
@@ -404,7 +405,7 @@ export async function runCheck(options) {
       if (allOk) await cache.set(key, { outputs, at: Date.now() });
     }
 
-    const built = buildCandidates(sentence, outputs, { keepKinds });
+    const built = buildCandidates(sentence, outputs, { keepKinds, minVotes });
     found += built.candidates.length;
     processed += 1;
     // 每 50 句落一次盘：全量要跑十几分钟，进程被关掉时不能把已经花掉的调用全丢掉。

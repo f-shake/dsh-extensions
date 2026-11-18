@@ -107,9 +107,10 @@ export function buildCandidates(sentence, samples, options = {}) {
   const keep = options.keepKinds instanceof Set ? options.keepKinds : null;
   const kept = (edit) => keep === null || keep.has(edit.kind);
   const changedVotes = evaluated.filter((item) => item.ok && item.edits.some(kept)).length;
-  // 门槛不能高于实际采样次数：samples=1 时门槛恒为 2，整本文档会「0 条可疑」，
-  // 用户以为没有错别字，实际是一次都没能凑够票。
-  const required = Math.min(MIN_VOTES, Math.max(1, evaluated.length));
+  // 门槛不能高于「采样次数 − 1」：samples=1 时没有 −1 可用，只能取 1，否则整本会「0 条可疑」；
+  // samples=2 时下限也是 1，要求两次全一致等于没有容错。minVotes 由配置给，默认 MIN_VOTES。
+  const minVotes = Number.isFinite(options.minVotes) ? Math.max(1, Math.floor(options.minVotes)) : MIN_VOTES;
+  const required = Math.min(minVotes, Math.max(1, evaluated.length - 1));
   if (changedVotes < required) return { candidates: [], changedVotes, samples: evaluated };
 
   const tally = new Map();

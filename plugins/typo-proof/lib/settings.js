@@ -19,6 +19,7 @@ export const EDITABLE_KEYS = new Set([
   "reviewModel",
   "minHanzi",
   "samples",
+  "minVotes",
   "concurrency",
   "checkReplace",
   "checkInsert",
@@ -57,7 +58,7 @@ export function validateSettings(patch) {
       continue;
     }
     // 三个数字参数：整数、有上下限。上限只是防手滑，不是业务约束。
-    const limits = { minHanzi: [1, 100], samples: [1, 10], concurrency: [1, 16] };
+    const limits = { minHanzi: [1, 100], samples: [1, 10], minVotes: [1, 10], concurrency: [1, 16] };
     const [low, high] = limits[key];
     const number = Number(raw);
     if (!Number.isInteger(number) || number < low || number > high) {
