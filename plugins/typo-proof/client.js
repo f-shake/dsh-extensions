@@ -407,6 +407,9 @@ window.__ModuleLoader__.load({
       '.tp-issue-head{display:flex;align-items:center;gap:8px;min-width:0;padding:8px 10px 0}',
       '.tp-issue-meta{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto}',
       '.tp-seg{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8f98);font-variant-numeric:tabular-nums}',
+      '.tp-type{flex:0 0 auto;font-size:10px;padding:0 6px;border-radius:4px;line-height:16px;margin-left:6px;background:color-mix(in srgb,var(--dsw-alias-label-secondary,#5c6370) 12%,transparent);color:var(--dsw-alias-label-secondary,#5c6370)}',
+      '.tp-checks{display:flex;gap:16px;flex-wrap:wrap;margin:4px 0 2px}',
+      '.tp-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary,#5c6370);cursor:pointer}',
       '.tp-hits{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a8f98);font-variant-numeric:tabular-nums}',
       '.tp-pill{flex:0 0 auto;margin-left:auto;font-size:10px;padding:0 7px;border-radius:999px;line-height:16px;border:1px solid}',
       '.tp-pill[data-state="confirmed"]{color:var(--dsw-alias-state-success-primary,#2e7d32);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2e7d32) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2e7d32) 10%,transparent)}',
@@ -668,6 +671,10 @@ window.__ModuleLoader__.load({
      */
     function IssueRow({ item, samples }) {
       const full = diffChars(item.original, item.corrected);
+      // 类型徽标：补字/删字/标点/空格，扫一百多条时靠它快速分流。
+      const typeName =
+        item.type === 'punct' ? '标点' : item.type === 'space' ? '空格' : item.kind === 'insert' ? '补字' : item.kind === 'delete' ? '删字' : '错字';
+      const ruleDriven = item.source === 'rule';
       // 否决项：“模型动过这个字”而不是“这个字要删掉”。
       const rejected = item.state === 'rejected';
       const display = rejected ? markProposal(full) : full;
@@ -739,11 +746,14 @@ window.__ModuleLoader__.load({
             'span',
             { className: 'tp-issue-meta' },
             h('span', { className: 'tp-seg' }, `第 ${item.seg} 段`),
-            h(
-              'span',
-              { className: 'tp-hits', title: changed > Number(item.hits) ? `支持这个改法 ${item.hits}/${total} 次；该处共 ${changed} 次采样改动过` : `支持这个改法 ${item.hits}/${total} 次` },
-              `${item.hits}/${total}`,
-            ),
+            h('span', { className: 'tp-type', 'data-type': item.type ?? 'replace' }, typeName),
+            ruleDriven
+              ? h('span', { className: 'tp-hits', title: '确定性规则检出，不经过采样投票' }, '规则')
+              : h(
+                  'span',
+                  { className: 'tp-hits', title: changed > Number(item.hits) ? `支持这个改法 ${item.hits}/${total} 次；该处共 ${changed} 次采样改动过` : `支持这个改法 ${item.hits}/${total} 次` },
+                  `${item.hits}/${total}`,
+                ),
             h('span', { className: 'tp-pill', 'data-state': item.state }, stateLabel(item.state)),
           ),
         ),
@@ -964,7 +974,18 @@ window.__ModuleLoader__.load({
         minHanzi: String(config.minHanzi ?? 8),
         samples: String(config.samples ?? 3),
         concurrency: String(config.concurrency ?? 3),
+        checkReplace: config.checkReplace !== false,
+        checkInsert: config.checkInsert !== false,
+        checkDelete: config.checkDelete !== false,
+        checkFormat: config.checkFormat !== false,
       });
+
+      const CHECK_ITEMS = [
+        { key: 'checkReplace', label: '错别字' },
+        { key: 'checkInsert', label: '漏字' },
+        { key: 'checkDelete', label: '多字' },
+        { key: 'checkFormat', label: '标点与空格' },
+      ];
 
       const providerIds = providers.map((provider) => provider.id).filter((id) => typeof id === 'string' && id !== '');
       const modelsFor = (providerId) => {
@@ -1035,6 +1056,10 @@ window.__ModuleLoader__.load({
           minHanzi: Number(draft.minHanzi),
           samples: Number(draft.samples),
           concurrency: Number(draft.concurrency),
+          checkReplace: draft.checkReplace !== false,
+          checkInsert: draft.checkInsert !== false,
+          checkDelete: draft.checkDelete !== false,
+          checkFormat: draft.checkFormat !== false,
         });
       }
 
@@ -1071,6 +1096,23 @@ window.__ModuleLoader__.load({
             h('div', { className: 'tp-field' }, h('label', null, '每句采样次数'), h('input', { ...text('samples'), type: 'number', min: 1, max: 10 })),
           ),
           h('div', { className: 'tp-field' }, h('label', null, '本地并发'), h('input', { ...text('concurrency'), type: 'number', min: 1, max: 16 })),
+          h(
+            'div',
+            { className: 'tp-row tp-checks' },
+            CHECK_ITEMS.map((item) =>
+              h(
+                'label',
+                { key: item.key, className: 'tp-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: draft[item.key] !== false,
+                  onChange: (event) => setDraft({ ...draft, [item.key]: event.target.checked }),
+                }),
+                item.label,
+              ),
+            ),
+          ),
+          h('p', { className: 'tp-help' }, '标点与空格是确定性规则，不调用模型；段末缺句号与连续标点只报告，不写进副本。'),
           error === '' ? null : h('div', { className: 'tp-error' }, error),
           h(
             'div',

@@ -12,7 +12,7 @@ test("candidates：三次都改同一处，票数为 3", () => {
     "我睡得很晚，他也睡的很晚。",
   ]);
   assert.equal(changedVotes, 3);
-  assert.deepEqual(candidates, [{ pos: 2, orig: "的", sugg: "得", votes: 3 }]);
+  assert.deepEqual(candidates, [{ kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 3 }]);
 });
 
 test("candidates：三次里只有两次改，仍然进候选", () => {
@@ -21,7 +21,7 @@ test("candidates：三次里只有两次改，仍然进候选", () => {
     "我睡得很晚，他也睡的很晚。",
     "我睡的很晚，他也睡的很晚。",
   ]);
-  assert.deepEqual(candidates, [{ pos: 2, orig: "的", sugg: "得", votes: 2 }]);
+  assert.deepEqual(candidates, [{ kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 2 }]);
 });
 
 test("candidates：三次只改一次的不进候选", () => {
@@ -41,9 +41,68 @@ test("candidates：不同位置都进并集，各自带票数", () => {
     "我睡的很晚，他也睡的很晚。",
   ]);
   assert.deepEqual(candidates, [
-    { pos: 2, orig: "的", sugg: "得", votes: 2 },
-    { pos: 9, orig: "的", sugg: "得", votes: 1 },
+    { kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 2 },
+    { kind: "replace", pos: 9, orig: "的", sugg: "得", votes: 1 },
   ]);
+});
+
+test("candidates：三次都补同一个字，给出补字候选", () => {
+  const sentence = { text: "我们一起去吃饭吧" };
+  const { candidates, changedVotes } = buildCandidates(sentence, [
+    "我们一起去吃饭了吧",
+    "我们一起去吃饭了吧",
+    "我们一起去吃饭了吧",
+  ]);
+  assert.equal(changedVotes, 3);
+  assert.deepEqual(candidates, [{ kind: "insert", pos: 7, orig: "", sugg: "了", votes: 3 }]);
+});
+
+test("candidates：三次里两次补同一个字，补字也进候选", () => {
+  const sentence = { text: "我们一起去吃饭吧" };
+  const { candidates } = buildCandidates(sentence, [
+    "我们一起去吃饭了吧",
+    "我们一起去吃饭了吧",
+    "我们一起去吃饭吧",
+  ]);
+  assert.deepEqual(candidates, [{ kind: "insert", pos: 7, orig: "", sugg: "了", votes: 2 }]);
+});
+
+test("candidates：三次都删同一个字，给出删字候选", () => {
+  const sentence = { text: "我们一起去吃饭吧" };
+  const { candidates } = buildCandidates(sentence, [
+    "我们一起去吃吧",
+    "我们一起去吃吧",
+    "我们一起去吃吧",
+  ]);
+  assert.deepEqual(candidates, [{ kind: "delete", pos: 6, orig: "饭", sugg: "", votes: 3 }]);
+});
+
+test("candidates：删三个字仍然成立（结构闸替相似度兜底）", () => {
+  const sentence = { text: "我昨天去了北京天安门" };
+  const { candidates } = buildCandidates(sentence, [
+    "我昨天去了北京",
+    "我昨天去了北京",
+    "我昨天去了北京",
+  ]);
+  assert.deepEqual(candidates, [{ kind: "delete", pos: 7, orig: "天安门", sugg: "", votes: 3 }]);
+});
+
+test("candidates：删四个字超出单次上限，该采样按改写作废", () => {
+  const result = evaluateSample("一二三四五六七八", "一二七八");
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "rewritten");
+});
+
+test("candidates：替换与增删混在一次采样里，只留替换", () => {
+  const result = evaluateSample("我睡的很晚，我们一起走吧", "我睡得很晚，我们一起走吧啊");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.edits, [{ kind: "replace", pos: 2, orig: "的", sugg: "得" }]);
+});
+
+test("candidates：一句里错两处仍然成立", () => {
+  const result = evaluateSample("我睡的很晚，他也睡的很晚。", "我睡得很晚，他也睡得很晚。");
+  assert.equal(result.ok, true);
+  assert.equal(result.edits.length, 2);
 });
 
 test("candidates：改标点不算错别字，该次采样作废", () => {
@@ -70,7 +129,7 @@ test("candidates：剥掉模型爱加的前缀、引号与代码围栏", () => {
 });
 
 test("candidates：多行输出取与原句最像的那一行", () => {
-  const raw = "原句：我睡的很晚。\n改正后：我睡得很晚。\n说明：把「的」改成「得」。";
+  const raw = "原句：我睡的很晚。\n改正后：我睡得很晚。\n说明：把“的”改成“得”。";
   assert.equal(sanitizeOutput(raw, "我睡的很晚。"), "我睡得很晚。");
 });
 
@@ -89,5 +148,5 @@ test("candidates：只采样一次时门槛跟着降，不能永远 0 条", () =
   // 门槛恒为 2 的话，samples=1 永远是「这本没有错别字」——比不检查更误导。
   const { candidates, changedVotes } = buildCandidates(SENTENCE, ["我睡得很晚，他也睡的很晚。"]);
   assert.equal(changedVotes, 1);
-  assert.deepEqual(candidates, [{ pos: 2, orig: "的", sugg: "得", votes: 1 }]);
+  assert.deepEqual(candidates, [{ kind: "replace", pos: 2, orig: "的", sugg: "得", votes: 1 }]);
 });

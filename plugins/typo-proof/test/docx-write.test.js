@@ -107,6 +107,105 @@ test("docx-write：多段同时改，后面的段落不受前面长度变化影�
   assert.equal(again.paragraphs[4].text, "我喜欢看小说，那天我睡得很晚，第二天起来天还没亮。");
 });
 
+test("docx-write：纯补字只出 w:ins，不出 w:del", () => {
+  const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
+  const { xml } = applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: NA, orig: "", sugg: "哪" }],
+    date: "2026-11-06T10:00:00Z",
+  });
+  assert.match(xml, /<w:ins /);
+  assert.doesNotMatch(xml, /<w:del /);
+  assert.equal(readDocument(xml).paragraphs[0].text, "我今天去了哪那个地方。");
+});
+
+test("docx-write：纯删字只出 w:del，不出 w:ins", () => {
+  const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
+  const { xml } = applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: NA, orig: "那", sugg: "" }],
+  });
+  assert.match(xml, /<w:del /);
+  assert.doesNotMatch(xml, /<w:ins /);
+  assert.equal(readDocument(xml).paragraphs[0].text, "我今天去了个地方。");
+});
+
+test("docx-write：段末补标点，插入点等于段长", () => {
+  const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
+  const length = Array.from("我今天去了那个地方。").length;
+  const { xml, skipped } = applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: length, orig: "", sugg: "好" }],
+  });
+  assert.deepEqual(skipped, []);
+  assert.equal(readDocument(xml).paragraphs[0].text, "我今天去了那个地方。好");
+});
+
+test("docx-write：机械类用独立作者名", () => {
+  const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
+  const { xml } = applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: NA, orig: "那", sugg: "哪", author: "typo-format" }],
+    date: "2026-11-06T10:00:00Z",
+  });
+  assert.match(xml, /<w:del w:id="\d+" w:author="typo-format"/);
+  assert.match(xml, /<w:ins w:id="\d+" w:author="typo-format"/);
+});
+
+test("docx-write：一次删两个字，跨 run 也各自落到自己的 run", () => {
+  const xml2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>甲乙</w:t></w:r><w:r><w:t>丙丁</w:t></w:r></w:p>
+<w:sectPr/></w:body></w:document>`;
+  const { paragraphs } = readDocument(xml2);
+  const { xml, applied } = applyRevisions({
+    documentXml: xml2,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: 1, orig: "乙丙", sugg: "" }],
+  });
+  assert.equal(applied.length, 1);
+  assert.equal(readDocument(xml).paragraphs[0].text, "甲丁");
+  assert.equal((xml.match(/<w:delText /g) ?? []).length, 2);
+});
+
+test("docx-write：两条编辑区间重叠时后一条记冲突，不能静默吞掉", () => {
+  const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
+  const { applied, skipped } = applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [
+      { paraIndex: 0, pos: NA, orig: "那个", sugg: "" },
+      { paraIndex: 0, pos: NA + 1, orig: "个", sugg: "" },
+    ],
+  });
+  assert.equal(applied.length, 1, "只有先到的那条写进去");
+  assert.equal(skipped[0].reason, "conflict");
+  assert.equal(readDocument(applyRevisions({
+    documentXml: MINI_DOCUMENT_XML,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: NA, orig: "那个", sugg: "" }],
+  }).xml).paragraphs[0].text, "我今天去了地方。");
+});
+
+test("docx-write：多字删除跨进超链接就整条拒绝", () => {
+  const xml2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>甲乙</w:t></w:r><w:hyperlink r:id="rId1"><w:r><w:t>丙丁</w:t></w:r></w:hyperlink></w:p>
+<w:sectPr/></w:body></w:document>`;
+  const { paragraphs } = readDocument(xml2);
+  const { applied, skipped } = applyRevisions({
+    documentXml: xml2,
+    paragraphs,
+    changes: [{ paraIndex: 0, pos: 1, orig: "乙丙", sugg: "" }],
+  });
+  assert.equal(applied.length, 0);
+  assert.equal(skipped[0].reason, "hyperlink");
+});
+
 test("docx-write：写副本只换正文，其他条目原样，原文件不动", async () => {
   const { dir, path } = await writeMiniDocx();
   const before = createHash("sha256").update(await readFile(path)).digest("hex");

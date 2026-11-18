@@ -74,6 +74,15 @@ test("settings：非法值不落盘", async () => {
   assert.deepEqual(await readSettings(path), {}, "被拒绝的保存不该留下任何东西");
 });
 
+test("settings：检查项开关只收布尔值，存下来的是真布尔", () => {
+  const bad = validateSettings({ checkFormat: "是的" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join("；"), /checkFormat 必须是 true 或 false/);
+
+  const good = validateSettings({ checkReplace: true, checkInsert: false, checkDelete: false, checkFormat: true });
+  assert.deepEqual(good.value, { checkReplace: true, checkInsert: false, checkDelete: false, checkFormat: true });
+});
+
 test("settings：读的时候逐字段容错，坏一个字段不牵连其余", async () => {
   const dir = await mkdtemp(join(tmpdir(), "typo-settings-"));
   const mixed = join(dir, "mixed.json");

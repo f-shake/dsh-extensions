@@ -9,7 +9,7 @@ import { createCache } from "../lib/cache.js";
 import { mapLimit, mergeByPosition, runCheck, toCsv } from "../lib/pipeline.js";
 import { readZip } from "../lib/zip.js";
 import { createJobStore, normalizeConfig, panelState } from "../index.js";
-import { miniDocx } from "./fixtures/mini-docx.js";
+import { MINI_DOCUMENT_XML, miniDocx } from "./fixtures/mini-docx.js";
 
 /**
  * 假模型：只认「睡的 → 睡得」这一处，其余原样返回。
@@ -319,13 +319,51 @@ test("pipeline：CSV 最后两列是改动次数与备选改法，前面各列�
   };
   const csv = toCsv([candidate]);
   const [header, row] = csv.replace("\uFEFF", "").trim().split("\r\n");
-  assert.ok(header.endsWith('"改动次数","备选改法"'), "新列只能加在最后，别把前面十列挤错位");
-  assert.ok(row.endsWith('"走（分歧→醒）"'), "备选改法带复核结论，不能只给一个字");
-  assert.equal(row.split('","').length, 12, "列数与表头一致");
+  assert.ok(header.endsWith('"改动次数","备选改法","类型","来源","规则"'), "新列只能加在最后，别把前面十列挤错位");
+  assert.ok(row.includes('"走（分歧→醒）"'), "备选改法带复核结论，不能只给一个字");
+  assert.ok(row.endsWith('"","",""'), "类型/来源/规则三列排在最后，旧候选留空");
+  assert.equal(row.split('","').length, 15, "列数与表头一致");
   const cells = row.split('","').map((cell) => cell.replace(/^"|"$/g, ""));
   assert.equal(cells[4], "2", "投票数＝支持最终改法的次数");
   assert.equal(cells[10], "3", "改动次数＝该处被改动的总次数");
   assert.equal(cells[3], "醒", "新字列仍然用复核给的字");
+});
+
+test("pipeline：合并时只报告的候选不当 winner，同位置要写副本的那条胜出", () => {
+  const base = {
+    paraIndex: 1,
+    sentenceIndex: 0,
+    pos: 3,
+    kind: "insert",
+    orig: "",
+    context: { before: "", text: "", after: "" },
+    samples: [],
+    review: { status: "confirmed", note: "" },
+  };
+  const merged = mergeByPosition([
+    { ...base, id: "rule:1:0:no-end:5", sugg: "。", votes: 0, reportOnly: true },
+    { ...base, id: "rule:1:0:pair:5", sugg: "”", votes: 0 },
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].sugg, "”", "要写副本的那条必须胜出");
+  assert.equal(merged[0].reportOnly, undefined, "胜出项不该带只报告标记");
+});
+
+test("pipeline：段末同时缺句号和引号时，补引号真的写进副本", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "typo-proof-pair-"));
+  const xml = MINI_DOCUMENT_XML.replace(
+    '<w:p w:rsidR="00A1">',
+    '<w:p><w:r><w:t>他说“今天天气不错。然后我们就一起出去玩了</w:t></w:r></w:p>\n<w:p w:rsidR="00A1">',
+  );
+  const file = join(dir, "pair.docx");
+  await writeFile(file, miniDocx(xml));
+
+  const result = await runCheck({ file, llm: fakeClient(), cache: createCache({ dir: join(dir, "cache") }), localModel: "m", minHanzi: 8 });
+  const pair = result.candidates.find((item) => item.rule === "pair-双引号");
+  assert.ok(pair, "补引号要进候选");
+  assert.equal(pair.reportOnly, false, "它不是只报告项");
+  const out = readZip(await readFile(result.copyPath)).get("word/document.xml").toString("utf8");
+  assert.match(out, /<w:t xml:space="preserve">”<\/w:t>/, "补引号必须写进副本");
 });
 
 test("pipeline：同一处两种改法跑完一整轮，面板/报告/CSV 都只剩一条", async () => {
@@ -476,4 +514,85 @@ test("pipeline：停止要报「已中断」，不能报成连不上模型", asy
   assert.equal(state.status, "idle", "面板要回到空闲态");
   assert.equal(state.note, "已停止");
   assert.equal(state.error, "");
+});
+
+test("pipeline：机械通道的候选不走模型，直接确认并署名 typo-format", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "typo-proof-rule-"));
+  const xml = MINI_DOCUMENT_XML.replace(
+    '<w:p w:rsidR="00A1">',
+    '<w:p><w:r><w:t>今天天气不错，他说,走吧，然后我们就出发了。</w:t></w:r></w:p>\n<w:p w:rsidR="00A1">',
+  );
+  const file = join(dir, "rule.docx");
+  await writeFile(file, miniDocx(xml));
+
+  const result = await runCheck({ file, llm: fakeClient(), cache: createCache({ dir: join(dir, "cache") }), localModel: "m", minHanzi: 8 });
+  const comma = result.candidates.find((item) => item.rule === "half-comma");
+  assert.ok(comma, "半角逗号必须被机械通道抓到");
+  assert.equal(comma.source, "rule");
+  assert.equal(comma.review.status, "confirmed", "机械类直接确认，不送模型");
+
+  const out = readZip(await readFile(result.copyPath)).get("word/document.xml").toString("utf8");
+  assert.match(out, /w:author="typo-format"/, "机械类修订要用独立作者名");
+});
+
+test("pipeline：低优先级的段末缺标点只报告，不写副本", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "typo-proof-low-"));
+  const xml = MINI_DOCUMENT_XML.replace(
+    '<w:p w:rsidR="00A1">',
+    '<w:p><w:r><w:t>今天下雨了。然后我去了很多地方，最后回家</w:t></w:r></w:p>\n<w:p w:rsidR="00A1">',
+  );
+  const file = join(dir, "low.docx");
+  await writeFile(file, miniDocx(xml));
+
+  const result = await runCheck({ file, llm: fakeClient(), cache: createCache({ dir: join(dir, "cache") }), localModel: "m", minHanzi: 8 });
+  const noEnd = result.candidates.find((item) => item.rule === "no-end");
+  assert.ok(noEnd, "段末缺标点要进报告");
+  assert.equal(noEnd.reportOnly, true, "低优先级只报告");
+  assert.equal(result.counts.written, 1, "副本里只应有那条语义修订");
+});
+
+/** 补字假模型：把「的很」改成「的得很」，三次一致。 */
+function addingClient() {
+  const client = {
+    async complete({ messages }) {
+      const text = messages[0].content[0].text;
+      const marker = "要校对的一句：";
+      const fromReview = text.lastIndexOf(marker);
+      const sentence =
+        fromReview >= 0
+          ? text.slice(fromReview + marker.length).split("\n")[0]
+          : text.split("\n").filter((line) => line.trim() !== "").at(-1);
+      return sentence.replace("的很", "的得很");
+    },
+  };
+  return client;
+}
+
+test("pipeline：关掉补字开关，补字候选不出现", async () => {
+  const { file, cache } = await fixture();
+  const on = await runCheck({ file, llm: addingClient(), cache, localModel: "m", minHanzi: 8 });
+  assert.ok(on.candidates.some((item) => item.kind === "insert"), "开关打开时补字要出现");
+
+  const off = await runCheck({ file, llm: addingClient(), cache, localModel: "m", minHanzi: 8, checks: { insert: false } });
+  assert.equal(off.candidates.filter((item) => item.kind === "insert").length, 0, "关掉后不能有补字候选");
+});
+
+test("pipeline：关掉格式检查就不产机械候选", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "typo-proof-noformat-"));
+  const xml = MINI_DOCUMENT_XML.replace(
+    '<w:p w:rsidR="00A1">',
+    '<w:p><w:r><w:t>今天天气不错，他说,走吧，然后我们就出发了。</w:t></w:r></w:p>\n<w:p w:rsidR="00A1">',
+  );
+  const file = join(dir, "noformat.docx");
+  await writeFile(file, miniDocx(xml));
+
+  const result = await runCheck({
+    file,
+    llm: fakeClient(),
+    cache: createCache({ dir: join(dir, "cache") }),
+    localModel: "m",
+    minHanzi: 8,
+    checks: { format: false },
+  });
+  assert.equal(result.candidates.filter((item) => item.source === "rule").length, 0);
 });

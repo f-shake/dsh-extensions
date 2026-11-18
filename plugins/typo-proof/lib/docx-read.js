@@ -52,6 +52,25 @@ function paragraphStyle(inner) {
 }
 
 /**
+ * 取段落的编号 id。
+ *
+ * 只认段落上直接写着的 `w:numPr/w:numId`：样式里间接继承的编号读不到，
+ * 那种段落会退化成「不参与月列表判定」——宁可漏跳，不能误跳。
+ * @param {string} inner - 段落内层 XML。
+ * @returns {string | null} `w:numId` 的 `w:val`。
+ */
+function paragraphNumId(inner) {
+  const properties = findElements(inner, "w:pPr")[0];
+  if (properties === undefined) return null;
+  const block = inner.slice(properties.start, properties.end);
+  const numbering = findElements(block, "w:numPr")[0];
+  if (numbering === undefined) return null;
+  const numId = findElements(block.slice(numbering.start, numbering.end), "w:numId")[0];
+  if (numId === undefined) return null;
+  return attrValue(numId.openTag, "w:val");
+}
+
+/**
  * 读整篇文档。
  *
  * 只取最外层段落：文本框里的段落是嵌套的，算进来会让同一段文字被检查两遍，
@@ -109,6 +128,7 @@ export function readDocument(documentXml) {
       range: { start: range.start, end: range.end },
       text,
       style: paragraphStyle(inner),
+      numId: paragraphNumId(inner),
       inTable,
       hasRevision,
       runs,

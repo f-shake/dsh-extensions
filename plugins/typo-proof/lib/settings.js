@@ -20,6 +20,10 @@ export const EDITABLE_KEYS = new Set([
   "minHanzi",
   "samples",
   "concurrency",
+  "checkReplace",
+  "checkInsert",
+  "checkDelete",
+  "checkFormat",
 ]);
 
 /**
@@ -42,6 +46,14 @@ export function validateSettings(patch) {
         continue;
       }
       value[key] = raw.trim();
+      continue;
+    }
+    if (key.startsWith("check")) {
+      if (typeof raw !== "boolean") {
+        errors.push(`${key} 必须是 true 或 false`);
+        continue;
+      }
+      value[key] = raw;
       continue;
     }
     // 三个数字参数：整数、有上下限。上限只是防手滑，不是业务约束。

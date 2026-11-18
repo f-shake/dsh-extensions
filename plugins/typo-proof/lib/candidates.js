@@ -9,7 +9,7 @@
  */
 
 import { compare } from "./diff.js";
-import { isHanzi } from "./xml.js";
+import { countHanzi } from "./xml.js";
 
 /** 一次采样最多认可几处改动。超过就当成改写。 */
 export const MAX_SAMPLE_EDITS = 5;
@@ -74,9 +74,20 @@ export function evaluateSample(original, raw) {
   }
 
   const { edits, changed, similarity } = compare(original, output);
-  const legal = edits.every((edit) => isHanzi(edit.orig) && isHanzi(edit.sugg));
+  // 增删可能一次动两三个字，不能再拿 isHanzi（它只认单个字）去卡。
+  const hanziText = (text) => text !== "" && countHanzi(text) === Array.from(text).length;
+  const legal = edits.every((edit) => {
+    if (edit.kind === "insert") return hanziText(edit.sugg);
+    if (edit.kind === "delete") return hanziText(edit.orig);
+    return hanziText(edit.orig) && hanziText(edit.sugg);
+  });
   if (!legal) return { ok: false, output, edits: [], reason: "illegal-edit", changed, similarity };
-  if (similarity < MIN_SIMILARITY) return { ok: false, output, edits: [], reason: "rewritten", changed, similarity };
+  // 增删自带结构闸（整句唯一一处、最多三个字），再拿相似度卡它会误杀「删了三个字」的正常句。
+  // 只有纯替换才需要相似度兜底——整词改写这类「没有编辑却面目全非」的情况靠它拦。
+  const structural = edits.some((edit) => edit.kind !== "replace");
+  if (!structural && similarity < MIN_SIMILARITY) {
+    return { ok: false, output, edits: [], reason: "rewritten", changed, similarity };
+  }
   if (edits.length > MAX_SAMPLE_EDITS) {
     return { ok: false, output, edits: [], reason: "too-many-edits", changed, similarity };
   }
@@ -89,10 +100,13 @@ export function evaluateSample(original, raw) {
  * @param {string[]} samples - 三次模型输出，顺序即采样序号。
  * @returns {{ candidates: object[], changedVotes: number, samples: object[] }} 候选与有效改动次数。
  */
-export function buildCandidates(sentence, samples) {
+export function buildCandidates(sentence, samples, options = {}) {
   const original = sentence.text;
   const evaluated = samples.map((raw) => evaluateSample(original, raw));
-  const changedVotes = evaluated.filter((item) => item.ok && item.edits.length > 0).length;
+  // 开关关掉某类编辑时，那一类既不算票、也不进候选。
+  const keep = options.keepKinds instanceof Set ? options.keepKinds : null;
+  const kept = (edit) => keep === null || keep.has(edit.kind);
+  const changedVotes = evaluated.filter((item) => item.ok && item.edits.some(kept)).length;
   // 门槛不能高于实际采样次数：samples=1 时门槛恒为 2，整本文档会「0 条可疑」，
   // 用户以为没有错别字，实际是一次都没能凑够票。
   const required = Math.min(MIN_VOTES, Math.max(1, evaluated.length));
@@ -103,7 +117,8 @@ export function buildCandidates(sentence, samples) {
     if (!item.ok) continue;
     const seen = new Set();
     for (const edit of item.edits) {
-      const key = `${edit.pos}:${edit.orig}:${edit.sugg}`;
+      if (!kept(edit)) continue;
+      const key = `${edit.kind}:${edit.pos}:${edit.orig}:${edit.sugg}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const entry = tally.get(key);

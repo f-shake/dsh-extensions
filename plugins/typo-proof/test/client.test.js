@@ -216,6 +216,10 @@ test("client：设置表单带着当前值打开，保存时把数字真的转�
     minHanzi: 9,
     samples: 3,
     concurrency: 4,
+    checkReplace: true,
+    checkInsert: true,
+    checkDelete: true,
+    checkFormat: true,
   });
   // 数字字段必须是 number：传字符串过去服务端会当成非法值拒掉。
   assert.equal(typeof saved[0].minHanzi, "number");

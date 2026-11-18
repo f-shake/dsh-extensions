@@ -14,6 +14,7 @@ import { buildCandidates, sanitizeOutput } from "./candidates.js";
 import { compare } from "./diff.js";
 import { readDocument } from "./docx-read.js";
 import { applyRevisions, writeRevisedCopy } from "./docx-write.js";
+import { scanParagraphs } from "./mechanics.js";
 import { PROMPT_VERSION, buildReviewMessages, buildSampleMessages } from "./prompts.js";
 import { selectSentences } from "./segment.js";
 import { readZip } from "./zip.js";
@@ -74,8 +75,19 @@ export async function mapLimit(items, limit, worker) {
  */
 export function applySuggestions(text, edits) {
   const chars = Array.from(text);
-  for (const edit of edits) {
-    if (edit.pos >= 0 && edit.pos < chars.length) chars[edit.pos] = edit.sugg;
+  // 从后往前改：先改前面的会让后面所有位置失效。
+  const ordered = [...edits].sort((left, right) => right.pos - left.pos);
+  for (const edit of ordered) {
+    if (edit.pos < 0 || edit.pos > chars.length) continue;
+    const kind = edit.kind ?? "replace";
+    if (kind === "insert") {
+      chars.splice(edit.pos, 0, ...Array.from(edit.sugg));
+    } else if (kind === "delete") {
+      chars.splice(edit.pos, Array.from(edit.orig).length);
+    } else {
+      // 机械类的替换可能一次换掉两三个字，按 orig 的长度切，不能当成单字。
+      chars.splice(edit.pos, Array.from(edit.orig ?? "").length, ...Array.from(edit.sugg));
+    }
   }
   return chars.join("");
 }
@@ -107,7 +119,8 @@ async function reviewCandidate(input) {
     // 于是每条候选都对不上位置、全被判成否决。
     const output = sanitizeOutput(raw, context.text);
     const { edits } = compare(context.text, output);
-    const samePosition = edits.find((edit) => edit.pos === candidate.pos);
+    // 补字和删字要和同类型的复核结果比：复核把「补一个字」改成「换一个字」，不是同一件事。
+    const samePosition = edits.find((edit) => edit.pos === candidate.pos && edit.kind === candidate.kind);
     if (samePosition === undefined) {
       const elsewhere =
         edits.length === 0
@@ -116,6 +129,10 @@ async function reviewCandidate(input) {
       return { status: "rejected", note: elsewhere };
     }
     if (samePosition.sugg === candidate.sugg) {
+      // 删字的 sugg 恒为空串：只比 sugg 等于「删几个字都算确认」，必须连删掉的原文一起比。
+      if (candidate.kind === "delete" && samePosition.orig !== candidate.orig) {
+        return { status: "rejected", note: `复核删掉的是“${samePosition.orig}”，与候选的“${candidate.orig}”不是同一段` };
+      }
       return { status: "confirmed", note: "复核模型独立得出了同样的改法" };
     }
     return {
@@ -149,6 +166,56 @@ export function finalSuggestion(candidate) {
 const REVIEW_RANK = { confirmed: 3, redirected: 2, rejected: 1 };
 
 /**
+ * 把机械命中挂到句子上，直接成为「已确认」的规则类候选。
+ *
+ * 机械通道不投票、不复核：半角逗号是不是错，不需要模型点头。
+ * 低优先级（段末缺标点、连续标点、段首标题行空格）只报告，不写进副本。
+ * @param {object[]} hits - `scanParagraphs` 的命中。
+ * @param {object[]} sentences - 切好的句子。
+ * @returns {{ candidates: object[], dropped: number }} 规则类候选，以及没落到任何句子上的命中数。
+ */
+export function mechanicalCandidates(hits, sentences) {
+  const list = Array.isArray(hits) ? hits : [];
+  const pieces = Array.isArray(sentences) ? sentences : [];
+  const out = [];
+  let dropped = 0;
+  for (const entry of list) {
+    const sentence = pieces.find(
+      (item) => item.paraIndex === entry.paraIndex && entry.pos >= item.start && entry.pos <= item.end,
+    );
+    if (sentence === undefined) {
+      // 短句没进 selectSentences：命中在报告里计数，但不构成候选，单独记账免得口径对不上。
+      dropped += 1;
+      continue;
+    }
+    const kind = entry.orig === "" ? "insert" : entry.sugg === "" ? "delete" : "replace";
+    out.push({
+      // id 前缀 rule: 与语义候选分开，同一段同一位置也不会撞 key。
+      id: `rule:${entry.paraIndex}:${sentence.index}:${entry.rule}:${entry.pos}`,
+      kind,
+      type: entry.type,
+      source: "rule",
+      paraIndex: entry.paraIndex,
+      sentenceIndex: sentence.index,
+      pos: entry.pos - sentence.start,
+      paragraphPos: entry.pos,
+      orig: entry.orig,
+      sugg: entry.sugg,
+      votes: 0,
+      rule: entry.rule,
+      note: entry.note,
+      priority: entry.priority,
+      reportOnly: entry.priority === "low",
+      sentence: sentence.text,
+      context: { before: sentence.before, text: sentence.text, after: sentence.after },
+      samples: [],
+      review: { status: "confirmed", note: entry.priority === "low" ? "规则检出（仅报告）" : "规则检出" },
+    });
+  }
+  return { candidates: out, dropped };
+}
+
+/**
  * 按「段:句:句内位置」把候选合并成一条。
  *
  * 三次采样在同一处可能给出两种改法（「行→算」「行→走」），`buildCandidates` 是
@@ -167,7 +234,8 @@ export function mergeByPosition(candidates) {
   const list = Array.isArray(candidates) ? candidates.filter((item) => item !== null && typeof item === "object") : [];
   const groups = new Map();
   for (const candidate of list) {
-    const key = `${candidate.paraIndex}:${candidate.sentenceIndex}:${candidate.pos}`;
+    // 替换与补字/删字可以落在同一个位置，语义不同，不能合并。
+    const key = `${candidate.paraIndex}:${candidate.sentenceIndex}:${candidate.kind}:${candidate.pos}`;
     const bucket = groups.get(key);
     if (bucket === undefined) groups.set(key, [candidate]);
     else bucket.push(candidate);
@@ -181,6 +249,9 @@ export function mergeByPosition(candidates) {
     }
     const ordered = [...bucket].sort(
       (left, right) =>
+        // 只报告的条目永远排在后面：它当 winner 会把同位置真正要写进副本的那条一起吞掉，
+        // 结果变成「一条都不写」，而不是「只写一条」。
+        Number(right.reportOnly !== true) - Number(left.reportOnly !== true) ||
         (REVIEW_RANK[right.review?.status] ?? 0) - (REVIEW_RANK[left.review?.status] ?? 0) ||
         (Number(right.votes) || 0) - (Number(left.votes) || 0) ||
         String(left.id ?? "").localeCompare(String(right.id ?? "")),
@@ -256,6 +327,13 @@ export async function runCheck(options) {
   const refresh = options.refresh === true;
   const samples = Number.isFinite(options.samples) ? Number(options.samples) : 3;
   const minHanzi = Number.isFinite(options.minHanzi) ? Number(options.minHanzi) : 8;
+  const checks = {
+    replace: options.checks?.replace !== false,
+    insert: options.checks?.insert !== false,
+    delete: options.checks?.delete !== false,
+    format: options.checks?.format !== false,
+  };
+  const keepKinds = new Set(["replace", "insert", "delete"].filter((kind) => checks[kind]));
   const concurrency = Number.isFinite(options.concurrency) ? Number(options.concurrency) : 3;
   const reviewConcurrency = Number.isFinite(options.reviewConcurrency) ? Number(options.reviewConcurrency) : 2;
   const localModel = String(options.localModel ?? "");
@@ -277,6 +355,10 @@ export async function runCheck(options) {
   const documentXml = documentEntry.toString("utf8");
   const { paragraphs, stats: docStats } = readDocument(documentXml);
   const { sentences, skipped, stats: segmentStats } = selectSentences(paragraphs, { minHanzi });
+  // 机械通道零成本，先跑：半角与空格不靠模型判，跑完直接是候选。
+  const mechanical = checks.format
+    ? scanParagraphs(paragraphs)
+    : { hits: [], stats: { paragraphs: paragraphs.length, monthlyLists: 0, skipped: {}, byRule: {} } };
 
   // 段数与字数在整轮里不变，每次都带上：进度对象是整体替换的，
   // 只在第一次带的话，面板头部过几秒就变成「0 段 · 0 字」。
@@ -322,7 +404,7 @@ export async function runCheck(options) {
       if (allOk) await cache.set(key, { outputs, at: Date.now() });
     }
 
-    const built = buildCandidates(sentence, outputs);
+    const built = buildCandidates(sentence, outputs, { keepKinds });
     found += built.candidates.length;
     processed += 1;
     // 每 50 句落一次盘：全量要跑十几分钟，进程被关掉时不能把已经花掉的调用全丢掉。
@@ -345,7 +427,10 @@ export async function runCheck(options) {
   for (const result of results) {
     for (const candidate of result.candidates) {
       candidates.push({
-        id: `${result.sentence.paraIndex}:${result.sentence.index}:${candidate.pos}:${candidate.sugg}`,
+        id: `${result.sentence.paraIndex}:${result.sentence.index}:${candidate.kind}:${candidate.pos}:${candidate.sugg}`,
+        kind: candidate.kind,
+        type: candidate.kind,
+        source: "llm",
         paraIndex: result.sentence.paraIndex,
         sentenceIndex: result.sentence.index,
         // pos 是句内偏移，diff 与面板显示都用它；
@@ -363,12 +448,15 @@ export async function runCheck(options) {
       });
     }
   }
+  const builtMechanical = mechanicalCandidates(mechanical.hits, sentences);
+  candidates.push(...builtMechanical.candidates);
   candidates.sort((left, right) => left.paraIndex - right.paraIndex || left.sentenceIndex - right.sentenceIndex || left.pos - right.pos);
 
-  emit({ phase: "reviewing", processed: 0, total: candidates.length, ...scope });
+  const reviewable = candidates.filter((candidate) => candidate.source === "llm");
+  emit({ phase: "reviewing", processed: 0, total: reviewable.length, ...scope });
 
   let reviewed = 0;
-  await mapLimit(candidates, reviewConcurrency, async (candidate) => {
+  await mapLimit(reviewable, reviewConcurrency, async (candidate) => {
     if (signal?.aborted === true) {
       candidate.review = { status: "failed", note: "已中断" };
       return;
@@ -379,7 +467,8 @@ export async function runCheck(options) {
     emit({
       phase: "reviewing",
       processed: reviewed,
-      total: candidates.length,
+      // 分母必须和 mapLimit 的输入一致：机械候选不送复核，算进总数会永远走不满。
+      total: reviewable.length,
       confirmed: candidates.filter((item) => item.review?.status === "confirmed").length,
       ...scope,
     });
@@ -392,7 +481,11 @@ export async function runCheck(options) {
 
   emit({ phase: "writing", processed: merged.length, total: merged.length, ...scope });
 
-  const accepted = merged.filter((candidate) => candidate.review?.status === "confirmed" || candidate.review?.status === "redirected");
+  const accepted = merged.filter(
+    (candidate) =>
+      (candidate.review?.status === "confirmed" || candidate.review?.status === "redirected") &&
+      candidate.reportOnly !== true,
+  );
   // 写入层遇到「同一位置两条建议」只取先到的那条，所以这里要先排好：
   // 票数高的在前，同票按 id（段号/句序/位置/字）稳定。排序放在这里而不是写入层，
   // 是为了让写入层不必知道 votes 这件事。
@@ -400,9 +493,12 @@ export async function runCheck(options) {
   const changes = accepted.map((candidate) => ({
     paraIndex: candidate.paraIndex,
     pos: candidate.paragraphPos,
+    kind: candidate.kind,
     orig: candidate.orig,
     sugg: finalSuggestion(candidate),
     candidateId: candidate.id,
+    // 语义类与机械类分开署名：Word 里可以只接受一类。
+    author: candidate.source === "rule" ? "typo-format" : "typo-proof",
   }));
 
   const { xml: revisedXml, applied, skipped: writeSkipped } = applyRevisions({
@@ -430,10 +526,13 @@ export async function runCheck(options) {
     document: docStats,
     segments: segmentStats,
     skippedParagraphs: skipped,
+    mechanical: { ...mechanical.stats, dropped: builtMechanical.dropped },
     counts: {
       sentences: sentences.length,
       // 这里是合并后的条数：一处位置只算一条，和面板上看到的卡片数一致。
       candidates: merged.length,
+      mechanical: merged.filter((item) => item.source === "rule").length,
+      reportOnly: merged.filter((item) => item.reportOnly === true).length,
       confirmed: merged.filter((item) => item.review?.status === "confirmed").length,
       redirected: merged.filter((item) => item.review?.status === "redirected").length,
       rejected: merged.filter((item) => item.review?.status === "rejected").length,
@@ -476,7 +575,9 @@ export function toCsv(candidates) {
   const escape = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
   // 新增的两列加在最后：前面十列的位置不变，按列号读的脚本不会错位。
   const lines = [
-    ["段号", "句序", "原字", "新字", "投票数", "复核结论", "复核说明", "原句", "前一句", "后一句", "改动次数", "备选改法"].map(escape).join(","),
+    ["段号", "句序", "原字", "新字", "投票数", "复核结论", "复核说明", "原句", "前一句", "后一句", "改动次数", "备选改法", "类型", "来源", "规则"]
+      .map(escape)
+      .join(","),
   ];
   for (const candidate of candidates) {
     const others = Array.isArray(candidate.alternatives) ? candidate.alternatives : [];
@@ -497,6 +598,9 @@ export function toCsv(candidates) {
         Number(candidate.changedVotes) || candidate.votes,
         // 同一位置被合并掉的其它改法，带复核结论：顿号隔开，和面板上说法一致。
         alternativeLabels(others).join("、"),
+        candidate.type ?? "",
+        candidate.source ?? "",
+        candidate.rule ?? "",
       ]
         .map(escape)
         .join(","),

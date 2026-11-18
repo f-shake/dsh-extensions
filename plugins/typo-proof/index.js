@@ -43,6 +43,11 @@ export function normalizeConfig(raw) {
     samples: number(source.samples, DEFAULT_SAMPLES, 1),
     concurrency: number(source.concurrency, DEFAULT_CONCURRENCY, 1),
     reviewConcurrency: number(source.reviewConcurrency, DEFAULT_REVIEW_CONCURRENCY, 1),
+    // 四类检查默认全开；显式存 false 才关。
+    checkReplace: source.checkReplace !== false,
+    checkInsert: source.checkInsert !== false,
+    checkDelete: source.checkDelete !== false,
+    checkFormat: source.checkFormat !== false,
     cacheDir: typeof source.cacheDir === "string" && source.cacheDir !== "" ? source.cacheDir : "",
   };
 }
@@ -125,7 +130,14 @@ export function toItems(candidates) {
       id: typeof candidate.id === "string" ? candidate.id : `${candidate.paraIndex}-${candidate.pos}`,
       seg: candidate.paraIndex + 1,
       original: candidate.context.text,
-      corrected: applySuggestions(candidate.context.text, [{ pos: candidate.pos, sugg: suggestion }]),
+      // 补字/删字要带上 kind 与 orig：只给 pos 和 sugg 的话，会让 applySuggestions 把它们当成单字替换。
+      corrected: applySuggestions(candidate.context.text, [
+        { pos: candidate.pos, kind: candidate.kind ?? "replace", orig: candidate.orig ?? "", sugg: suggestion },
+      ]),
+      kind: candidate.kind ?? "replace",
+      type: candidate.type ?? "replace",
+      source: candidate.source ?? "llm",
+      reportOnly: candidate.reportOnly === true,
       hits: candidate.votes,
       // 支持最终改法的票数与「这处被改过几次」不是一回事，分开给：面板显示前者，悬停说后者。
       changed: Number(candidate.changedVotes) || Number(candidate.votes) || 0,
@@ -195,6 +207,7 @@ export function createJobStore() {
       samples: task.samples,
       concurrency: task.concurrency,
       reviewConcurrency: task.reviewConcurrency,
+      checks: task.checks,
       localModel: task.models.local,
       reviewModel: task.models.review,
       signal: controller.signal,
@@ -468,9 +481,12 @@ export function createHandlers(deps) {
           reviewProvider: config.reviewProvider,
           reviewModel: config.reviewModel,
           minHanzi: config.minHanzi,
-    samples: config.samples,
           samples: config.samples,
           concurrency: config.concurrency,
+          checkReplace: config.checkReplace,
+          checkInsert: config.checkInsert,
+          checkDelete: config.checkDelete,
+          checkFormat: config.checkFormat,
         },
         settingsPath: config.settingsPath,
       });
@@ -659,6 +675,12 @@ export function apply(ctx, rawConfig) {
       samples: config.samples,
       concurrency: config.concurrency,
       reviewConcurrency: config.reviewConcurrency,
+      checks: {
+        replace: options.checks?.replace ?? config.checkReplace,
+        insert: options.checks?.insert ?? config.checkInsert,
+        delete: options.checks?.delete ?? config.checkDelete,
+        format: options.checks?.format ?? config.checkFormat,
+      },
       models: {
         local: `${config.localProvider}/${config.localModel}`,
         review: config.reviewModel === "" ? "（未配置，用本地模型复核）" : `${config.reviewProvider}/${config.reviewModel}`,
@@ -679,6 +701,10 @@ export function apply(ctx, rawConfig) {
           properties: {
             file: { type: "string", description: "docx 的绝对路径；不传就用插件配置里的 file" },
             minHanzi: { type: "number", description: "句子里少于这么多汉字就不检，默认 8" },
+            checkReplace: { type: "boolean", description: "查错别字（单字替换），默认 true" },
+            checkInsert: { type: "boolean", description: "查漏字（补一个字，最多三个），默认 true" },
+            checkDelete: { type: "boolean", description: "查多字（删一个字，最多三个），默认 true" },
+            checkFormat: { type: "boolean", description: "查半角标点与多余空格，默认 true" },
           },
           required: [],
           additionalProperties: false,
@@ -693,19 +719,23 @@ export function apply(ctx, rawConfig) {
               confirmed: { type: "number" },
               disputed: { type: "number" },
               rejected: { type: "number" },
+              mechanical: { type: "number" },
+              reportOnly: { type: "number" },
               copyPath: { type: "string" },
               reportPath: { type: "string" },
               csvPath: { type: "string" },
               downloadUrl: { type: "string" },
             },
-            required: ["file", "segments", "candidates", "confirmed", "disputed", "rejected", "copyPath", "reportPath", "csvPath", "downloadUrl"],
+            required: ["file", "segments", "candidates", "confirmed", "disputed", "rejected", "mechanical", "reportOnly", "copyPath", "reportPath", "csvPath", "downloadUrl"],
             additionalProperties: false,
           },
           render(_args, value) {
             const lines = [`${basename(value.file)}：${value.segments} 段，${value.candidates} 条可疑，其中云端确认 ${value.confirmed} 条。`];
             if (value.disputed > 0) lines.push(`有 ${value.disputed} 条两边改法不一致，需要你定夺。`);
+            if (value.mechanical > 0) lines.push(`规则检出 ${value.mechanical} 条（标点与空格，不经过模型）。`);
+            if (value.reportOnly > 0) lines.push(`另有 ${value.reportOnly} 条低优先级问题只报告、没有写进副本。`);
             if (value.copyPath !== "") lines.push(`带修订的副本：${value.copyPath}`);
-            else lines.push("没有确认的改动，所以没有生成副本。");
+            else lines.push("没有要写进副本的改动，所以没有生成副本。");
             lines.push("下载入口在对话里的卡片上，回复里不要贴这些路径。");
             return [{ type: "text", text: lines.join("\n") }];
           },
@@ -717,6 +747,8 @@ export function apply(ctx, rawConfig) {
               confirmed: value.confirmed,
               disputed: value.disputed,
               rejected: value.rejected,
+              mechanical: value.mechanical,
+              reportOnly: value.reportOnly,
               downloadUrl: value.downloadUrl,
             };
           },
@@ -725,11 +757,23 @@ export function apply(ctx, rawConfig) {
           const job = await start({
             file: typeof args?.file === "string" ? args.file : "",
             minHanzi: args?.minHanzi,
+            checks: {
+              replace: args?.checkReplace,
+              insert: args?.checkInsert,
+              delete: args?.checkDelete,
+              format: args?.checkFormat,
+            },
           });
           const result = await job.promise;
-          const confirmed = result.candidates.filter((item) => item.review?.status === "confirmed").length;
+          // 「云端确认」只算走过盲复核的语义候选：机械类直接 confirmed，低优先级只报告，
+          // 把它们混进来，卡片就会出现「云端确认 10 条」紧跟着「没有生成副本」。
+          const confirmed = result.candidates.filter(
+            (item) => item.review?.status === "confirmed" && item.source !== "rule" && item.reportOnly !== true,
+          ).length;
           const redirected = result.candidates.filter((item) => item.review?.status === "redirected").length;
           const rejected = result.candidates.filter((item) => item.review?.status === "rejected").length;
+          const mechanical = result.candidates.filter((item) => item.source === "rule").length;
+          const reportOnly = result.candidates.filter((item) => item.reportOnly === true).length;
           return {
             file: result.file,
             segments: result.paragraphs.length,
@@ -737,6 +781,8 @@ export function apply(ctx, rawConfig) {
             confirmed,
             disputed: redirected,
             rejected,
+            mechanical,
+            reportOnly,
             copyPath: result.copyPath,
             reportPath: result.reportPath,
             csvPath: result.csvPath,

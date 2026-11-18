@@ -41,6 +41,17 @@ test("docx-read：run 偏移自洽，段文本能按 run 还原", () => {
   }
 });
 
+test("docx-read：读出段落直接的 w:numId，没有编号时为 null", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="8"/></w:numPr></w:pPr><w:r><w:t>第1天</w:t></w:r></w:p>
+<w:p><w:r><w:t>普通段落</w:t></w:r></w:p>
+<w:sectPr/></w:body></w:document>`;
+  const { paragraphs } = readDocument(xml);
+  assert.equal(paragraphs[0].numId, "8");
+  assert.equal(paragraphs[1].numId, null);
+});
+
 test("docx-read：runAt 落在字符所属的 run 上", () => {
   const { paragraphs } = readDocument(MINI_DOCUMENT_XML);
   const paragraph = paragraphs[3];
