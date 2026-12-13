@@ -1,6 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { apply, applyEnter, createHandlers, createStore, createTool, sessionIdOf } from "../index.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  apply,
+  applyEnter,
+  createHandlers,
+  createState,
+  createStore,
+  createTool,
+  sessionIdOf,
+} from "../index.js";
 
 const START = 1_000_000;
 
@@ -104,6 +115,37 @@ function makeAgent(sessionId) {
 }
 
 /**
+ * 造一个同时有 steer 与 followup 的 agent，两个入口分别记录。
+ * @param {string} sessionId - 会话 id。
+ * @returns {{ agent: object, steers: object[], followups: object[] }} agent 与调用记录。
+ */
+function makeSteerAgent(sessionId) {
+  const steers = [];
+  const followups = [];
+  return {
+    steers,
+    followups,
+    agent: {
+      sessionId,
+      steer(message) {
+        steers.push(message);
+      },
+      followup(message) {
+        followups.push(message);
+      },
+    },
+  };
+}
+
+/**
+ * 造一个用完即弃的临时状态目录。
+ * @returns {string} 目录路径；调用方负责删。
+ */
+function tempStateDir() {
+  return mkdtempSync(join(tmpdir(), "vibe-phase-bar-"));
+}
+
+/**
  * 把一次请求打给路由，返回响应。
  * @param {object} handler - 路由处理函数。
  * @param {object} req - 请求对象。
@@ -117,7 +159,8 @@ async function call(handler, req) {
 
 test("apply 注册工具、路由与 agent 清理监听", () => {
   const { ctx, tools, routes, listeners } = createHarness();
-  apply(ctx, {});
+  // stateDir 传 null 关掉落盘：这条只验注册，不该往真实主目录写文件。
+  apply(ctx, { stateDir: null });
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, "vibe_phase");
   assert.equal(routes.length, 1);
@@ -344,9 +387,9 @@ test("坏 JSON 与未知路由各自返回 400 / 404", async () => {
   assert.equal(missing.status, 404);
 });
 
-test("agent 销毁时清掉它的阶段状态", async () => {
+test("agent 销毁只解绑 agent，状态留着等重启恢复", async () => {
   const { ctx, tools, routes, listeners } = createHarness();
-  apply(ctx, {});
+  apply(ctx, { stateDir: null });
   const tool = tools[0];
   const handler = routes[0].handler;
   const { agent } = makeAgent("s1");
@@ -355,9 +398,30 @@ test("agent 销毁时清掉它的阶段状态", async () => {
   const before = await call(handler, getReq("/vibe-phase/state?session=s1"));
   assert.equal(before.body.state.phase, 2);
 
+  // 关停时 DSH 会对活着的 agent 触发 disposal。这里只解绑，不删档——
+  // 删档等于把「重启后恢复」要服务的会话抹掉，特性等于没有。
   listeners.get("agent/disposed")({ agent });
   const after = await call(handler, getReq("/vibe-phase/state?session=s1"));
-  assert.equal(after.body.state, null);
+  assert.equal(after.body.state.phase, 2);
+});
+
+test("重启后不恢复等待确认的闪烁", async () => {
+  const dir = tempStateDir();
+  try {
+    const store = createStore({ stateDir: dir });
+    const tool = createTool({ store });
+    const { agent } = makeAgent("s1");
+    await tool.execute({ action: "enter", phase: 2 }, { agent });
+    await tool.execute({ action: "request", phase: 3 }, { agent });
+    assert.equal(store.get("s1").state.pending, 3);
+
+    const reopened = createStore({ stateDir: dir });
+    // 闪烁不恢复：重启后条一直闪，用户会以为有事等他点。
+    assert.equal(reopened.get("s1").state.pending, null);
+    assert.equal(reopened.get("s1").state.phase, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("sessionIdOf 兼容几种挂法", () => {
@@ -403,7 +467,7 @@ test("open 带 fresh 把已有状态清回阶段一，同样不发消息", async
   store.get("s1").state = {
     ...applyEnter(store.get("s1").state, 4, START),
     skipped: [3],
-    verify: ["unit", "e2e"],
+    verify: { unit: true, e2e: true },
   };
   const before = followups.length;
 
@@ -411,7 +475,7 @@ test("open 带 fresh 把已有状态清回阶段一，同样不发消息", async
   assert.equal(res.status, 200);
   assert.equal(res.body.state.phase, 1);
   assert.equal(res.body.state.pending, null);
-  assert.deepEqual(res.body.state.verify, []);
+  assert.deepEqual(res.body.state.verify, { unit: false, unitScope: "narrow", e2e: false, release: false });
   assert.deepEqual(res.body.state.skipped, []);
   assert.equal(followups.length, before);
   // agent 绑定保留：重开之后点阶段二仍能直接发消息。
@@ -544,14 +608,18 @@ test("确认时带上验证方式，消息列出方式且状态记住它", async
 
   const res = await call(
     handler,
-    postReq("/vibe-phase/confirm", { session: "s1", phase: 4, options: { verify: ["e2e", "unit"] } }),
+    postReq("/vibe-phase/confirm", {
+      session: "s1",
+      phase: 4,
+      options: { verify: { unit: true, e2e: true } },
+    }),
   );
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body.state.verify, ["unit", "e2e"]);
-  assert.match(followups[0].content[0].text, /验证方式：全量单元测试、端到端验证/);
+  assert.deepEqual(res.body.state.verify, { unit: true, unitScope: "narrow", e2e: true, release: false });
+  assert.match(followups[0].content[0].text, /验证方式：单元测试（窄范围）、端到端验证/);
 });
 
-test("勾了「改动相关单元测试」：路由接受它，消息也照它的标签写", async () => {
+test("单元测试切到全量：路由接受它，消息带上全量", async () => {
   const store = createStore();
   const tool = createTool({ store });
   const handler = createHandlers({ store, clock: () => START }).handle;
@@ -563,12 +631,12 @@ test("勾了「改动相关单元测试」：路由接受它，消息也照它�
     postReq("/vibe-phase/confirm", {
       session: "s1",
       phase: 4,
-      options: { verify: ["unit-scope", "e2e"] },
+      options: { verify: { unit: true, unitScope: "full" } },
     }),
   );
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body.state.verify, ["unit-scope", "e2e"]);
-  assert.match(followups[0].content[0].text, /验证方式：改动相关单元测试、端到端验证/);
+  assert.deepEqual(res.body.state.verify, { unit: true, unitScope: "full", e2e: false, release: false });
+  assert.match(followups[0].content[0].text, /验证方式：单元测试（全量）/);
 });
 
 test("非法的选项组合返回 400，不推进状态也不发消息", async () => {
@@ -587,3 +655,122 @@ test("非法的选项组合返回 400，不推进状态也不发消息", async (
   assert.equal(store.get("s1").state.phase, 3);
 });
 
+test("确认消息走 steer 插话，不排队", async () => {
+  const store = createStore();
+  const tool = createTool({ store });
+  const handler = createHandlers({ store, clock: () => START }).handle;
+  const { agent, steers, followups } = makeSteerAgent("s1");
+
+  await tool.execute({ action: "enter", phase: 1 }, { agent });
+  const res = await call(handler, postReq("/vibe-phase/confirm", { session: "s1", phase: 2 }));
+
+  assert.equal(res.status, 200);
+  assert.equal(steers.length, 1);
+  // 有 steer 时绝不能退回去排队：排队要等整个回合结束，点了「进入」却半天没反应。
+  assert.equal(followups.length, 0);
+  assert.equal(steers[0].content[0].text, "确认进入阶段 2（开发）。");
+});
+
+test("agent 只有 followup 时降级投递，不至于点了没反应", async () => {
+  const store = createStore();
+  const tool = createTool({ store });
+  const handler = createHandlers({ store, clock: () => START }).handle;
+  const { agent, followups } = makeAgent("s1");
+
+  await tool.execute({ action: "enter", phase: 1 }, { agent });
+  const res = await call(handler, postReq("/vibe-phase/confirm", { session: "s1", phase: 2 }));
+
+  assert.equal(res.status, 200);
+  assert.equal(followups.length, 1);
+});
+
+test("两个投递入口都没有时返回 409，状态不动", async () => {
+  const store = createStore();
+  const tool = createTool({ store });
+  const handler = createHandlers({ store, clock: () => START }).handle;
+  const { agent } = makeAgent("s1");
+  await tool.execute({ action: "enter", phase: 1 }, { agent });
+  delete agent.followup;
+
+  const res = await call(handler, postReq("/vibe-phase/confirm", { session: "s1", phase: 2 }));
+  assert.equal(res.status, 409);
+  assert.equal(store.get("s1").state.phase, 1);
+});
+
+test("状态落盘后新进程能按会话读回来", async () => {
+  const dir = tempStateDir();
+  try {
+    const store = createStore({ stateDir: dir });
+    const tool = createTool({ store });
+    const { agent } = makeAgent("s1");
+    await tool.execute({ action: "enter", phase: 3 }, { agent });
+
+    // 模拟 DSH 重启：丢掉内存里的 store，按同一个目录重建。
+    const reopened = createStore({ stateDir: dir });
+    const entry = reopened.get("s1");
+    assert.equal(entry.state.phase, 3);
+    // agent 属于旧进程，不能跟着存档走。
+    assert.equal(entry.agent, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("状态文件损坏时当作没有存档，插件照常启动", async () => {
+  const dir = tempStateDir();
+  try {
+    writeFileSync(join(dir, "state.json"), "{ 这不是 JSON", "utf8");
+    const store = createStore({ stateDir: dir });
+    assert.equal(store.get("s1"), undefined);
+
+    const tool = createTool({ store });
+    const { agent } = makeAgent("s1");
+    const result = await tool.execute({ action: "enter", phase: 2 }, { agent });
+    assert.equal(result.text, "已进入阶段 2（开发）。");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("旧存档的数组式验证方式迁移成新结构", async () => {
+  const dir = tempStateDir();
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "state.json"),
+      JSON.stringify({ s1: { ...createState(), phase: 4, verify: ["unit", "e2e"] } }),
+      "utf8",
+    );
+    const store = createStore({ stateDir: dir });
+    assert.deepEqual(store.get("s1").state.verify, {
+      unit: true,
+      unitScope: "full",
+      e2e: true,
+      release: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("确认进入阶段五时带的开关落进状态并写进消息", async () => {
+  const store = createStore();
+  const tool = createTool({ store });
+  const handler = createHandlers({ store, clock: () => START }).handle;
+  const { agent, followups } = makeAgent("s1");
+  await tool.execute({ action: "enter", phase: 4 }, { agent });
+
+  const res = await call(
+    handler,
+    postReq("/vibe-phase/confirm", {
+      session: "s1",
+      phase: 5,
+      options: { markUntested: true, autoPush: true },
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.state.precommit, true);
+  assert.equal(res.body.state.markUntested, true);
+  assert.equal(res.body.state.autoPush, true);
+  assert.match(followups[0].content[0].text, /未人工测试/);
+});

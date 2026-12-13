@@ -24,18 +24,50 @@ window.__ModuleLoader__.load({
     const SKILL_COMMAND = '/vibe-coding ';
     /** 阶段四的验证方式。id 与宿主一致，顺序即弹框顺序。 */
     const VERIFY_CHOICES = [
-      { id: 'unit', label: '全量单元测试', note: '整套单元测试跑一遍' },
-      {
-        id: 'unit-scope',
-        label: '改动相关单元测试',
-        note: '只跑这次改动涉及模块的单测',
-      },
+      { id: 'unit', label: '单元测试', note: '整套跑一遍，或只跑改动相关' },
       { id: 'e2e', label: '端到端验证', note: '按真实路径把流程走通' },
       { id: 'release', label: '发布测试', note: '打包与发布链路' },
     ];
-    /** 阶段四弹框的默认勾选：单测 + 端到端。 */
-    const DEFAULT_VERIFY = ['unit', 'e2e'];
+    /** 单元测试的两种粒度。只勾了单元测试时才显示。 */
+    const UNIT_SCOPES = [
+      { id: 'narrow', label: '窄范围', note: '只跑改动相关' },
+      { id: 'full', label: '全量', note: '整套跑一遍' },
+    ];
+    /** 阶段四弹框的默认勾选：单测（窄范围）+ 端到端。 */
+    const DEFAULT_VERIFY = { unit: true, unitScope: 'narrow', e2e: true, release: false };
+    /** 提交弹窗两个开关的记忆键。存浏览器本地：换设备或清缓存就回到默认关。 */
+    const SUBMIT_PREF_KEY = 'vibe-phase-bar:submit';
     const STYLE_ID = 'vibe-phase-bar';
+
+    /**
+     * 读出上次用过的提交开关。
+     * @returns {{ markUntested: boolean, autoPush: boolean }} 开关状态。
+     */
+    function loadSubmitPref() {
+      try {
+        const raw = window.localStorage.getItem(SUBMIT_PREF_KEY);
+        if (raw === null) return { markUntested: false, autoPush: false };
+        const parsed = JSON.parse(raw);
+        return {
+          markUntested: parsed?.markUntested === true,
+          autoPush: parsed?.autoPush === true,
+        };
+      } catch {
+        return { markUntested: false, autoPush: false };
+      }
+    }
+
+    /**
+     * 记住这次用过的提交开关。
+     * @param {{ markUntested: boolean, autoPush: boolean }} value - 开关状态。
+     */
+    function saveSubmitPref(value) {
+      try {
+        window.localStorage.setItem(SUBMIT_PREF_KEY, JSON.stringify(value));
+      } catch {
+        // 隐私模式之类写不进去：开关这次照常生效，只是下次不记得。
+      }
+    }
 
     /**
      * 点击瞬间的本地状态：只算条上要显示的那几个字段，其余仍以宿主返回为准。
@@ -52,7 +84,7 @@ window.__ModuleLoader__.load({
       } else if (phase === 2 && state.devMode === 'split' && state.devStep === 'a') {
         next.devStep = 'b';
       }
-      if (options !== undefined && Array.isArray(options.verify)) next.verify = options.verify;
+      if (options !== undefined && options.verify !== undefined) next.verify = options.verify;
       return next;
     }
 
@@ -69,7 +101,7 @@ window.__ModuleLoader__.load({
         state: null,
         error: false,
         hidden: false,
-        lastVerify: [...DEFAULT_VERIFY],
+        lastVerify: { ...DEFAULT_VERIFY },
         notice: null,
       };
       const listeners = new Set();
@@ -130,7 +162,7 @@ window.__ModuleLoader__.load({
               state: next,
               error: false,
               hidden: next === null ? false : snapshot.hidden,
-              lastVerify: next === null ? [...DEFAULT_VERIFY] : snapshot.lastVerify,
+              lastVerify: next === null ? { ...DEFAULT_VERIFY } : snapshot.lastVerify,
             });
           }
         } catch {
@@ -232,10 +264,10 @@ window.__ModuleLoader__.load({
         },
         /**
          * 记住这次选的验证方式，下次弹框拿它当默认值。
-         * @param {string[]} list - 已按弹框顺序排好的 id。
+         * @param {object} verify - 验证方式状态。
          */
-        rememberVerify(list) {
-          publish({ lastVerify: [...list] });
+        rememberVerify(verify) {
+          publish({ lastVerify: { ...verify } });
         },
         async reset() {
           issued += 1;
@@ -246,7 +278,7 @@ window.__ModuleLoader__.load({
               error: false,
               hidden: false,
               notice: null,
-              lastVerify: [...DEFAULT_VERIFY],
+              lastVerify: { ...DEFAULT_VERIFY },
             });
           } catch {
             publish({ error: true });
@@ -310,14 +342,19 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 把验证方式 id 列成中文。
-     * @param {string[]} ids - 验证方式 id。
-     * @returns {string} 顿号连接的显示名。
+     * 把验证方式列成中文，单元测试带上粒度。
+     * @param {object} verify - 验证方式状态。
+     * @returns {string} 顿号连接的显示名；一项都没选时为空串。
      */
-    function verifySummary(ids) {
-      return ids
-        .map((id) => VERIFY_CHOICES.find((item) => item.id === id)?.label ?? id)
-        .join('、');
+    function verifySummary(verify) {
+      const parts = [];
+      if (verify.unit === true) {
+        const scope = UNIT_SCOPES.find((item) => item.id === verify.unitScope)?.label ?? '窄范围';
+        parts.push(`单元测试（${scope}）`);
+      }
+      if (verify.e2e === true) parts.push('端到端验证');
+      if (verify.release === true) parts.push('发布测试');
+      return parts.join('、');
     }
 
     /**
@@ -336,7 +373,7 @@ window.__ModuleLoader__.load({
       if (phase === 2 && state.devMode === 'split' && state.devStep === 'b') {
         return '阶段 2b（开发·完整实现）';
       }
-      if (phase === 4 && Array.isArray(state.verify) && state.verify.length > 0) {
+      if (phase === 4 && state.verify !== null && verifySummary(state.verify) !== '') {
         return `阶段 4（验证）· 已选 ${verifySummary(state.verify)}`;
       }
       if (phase === 5 && state.phase === 5) {
@@ -410,7 +447,7 @@ window.__ModuleLoader__.load({
 [data-vibe-phase] .vpb-step{align-self:flex-start;margin-left:2px;font-size:10px;line-height:1.2;opacity:.7}
 .vpb-layer{position:fixed;inset:0;z-index:60}
 .vpb-scrim{position:absolute;inset:0;background:transparent}
-.vpb-panel{position:absolute;box-sizing:border-box;width:min(92vw,320px);max-height:calc(100vh - 24px);overflow-y:auto;padding:10px;border-radius:10px;background:var(--dsw-specific-input-major,#2c2c2e);color:var(--dsw-alias-label-primary,#f9fafb);border:1px solid var(--dsw-alias-border-l2,#ffffff1f);box-shadow:0 8px 28px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:4px}
+.vpb-panel{position:absolute;box-sizing:border-box;width:min(92vw,360px);max-height:calc(100vh - 24px);overflow-y:auto;padding:10px;border-radius:10px;background:var(--dsw-specific-input-major,#2c2c2e);color:var(--dsw-alias-label-primary,#f9fafb);border:1px solid var(--dsw-alias-border-l2,#ffffff1f);box-shadow:0 8px 28px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:4px}
 .vpb-panel-title{margin:0 0 2px;font-size:12px;font-weight:600}
 .vpb-opt{display:flex;gap:8px;align-items:flex-start;width:100%;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:7px 8px;border-radius:8px;cursor:pointer}
 .vpb-opt:hover{background:var(--dsw-alias-interactive-bg-hover,#ffffff14)}
@@ -433,6 +470,20 @@ window.__ModuleLoader__.load({
 .vpb-btn[data-primary]:hover{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#7aaaff) 88%,#000)}
 .vpb-btn:disabled{opacity:.4;cursor:not-allowed}
 .vpb-hint{margin:0;font-size:11px;line-height:1.35;opacity:.6}
+/* 单元测试的粒度开关：整行是一件事，勾选底色包住行尾的两档文字。
+   不把两档做成按钮组——那一行本身已经是勾选项，再套一层灰底圆角，
+   「勾不勾单元测试」和「跑多全」就会看成两个独立控件。 */
+.vpb-opt-row{display:flex;align-items:center;gap:4px;border-radius:8px;transition:background .15s ease}
+.vpb-opt-row:hover{background:var(--dsw-alias-interactive-bg-hover,#ffffff14)}
+.vpb-opt-row[data-checked]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#7aaaff) 14%,transparent)}
+.vpb-opt-row[data-checked]:hover{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#7aaaff) 19%,transparent)}
+.vpb-opt-row .vpb-opt{flex:1;min-width:0}
+.vpb-opt-row .vpb-opt:hover,.vpb-opt-row .vpb-opt[data-checked]{background:transparent}
+.vpb-scope{display:flex;flex:0 0 auto;align-items:center;gap:6px;padding-right:10px;font-size:11px;line-height:1.3}
+.vpb-seg{border:0;background:transparent;color:inherit;font:inherit;font-size:11px;line-height:1.3;padding:2px 0;border-radius:5px;cursor:pointer;opacity:.45;white-space:nowrap;transition:opacity .15s ease,color .15s ease}
+.vpb-seg:hover{opacity:.8}
+.vpb-seg[data-active]{opacity:1;font-weight:600;color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#7aaaff) 88%,var(--dsw-alias-label-primary,#f9fafb))}
+.vpb-seg:focus-visible{outline:2px solid color-mix(in srgb,var(--dsw-alias-label-primary,#f9fafb) 38%,transparent);outline-offset:1px}
 `;
       document.head.appendChild(tag);
       return () => tag.remove();
@@ -509,7 +560,9 @@ window.__ModuleLoader__.load({
       // 面板是纯本地状态：开着不代表宿主变了，取消就等于什么都没发生。
       const [dialog, setDialog] = React.useState(null);
       const [devSplit, setDevSplit] = React.useState(false);
-      const [verifyChoice, setVerifyChoice] = React.useState(() => [...snapshot.lastVerify]);
+      const [verifyChoice, setVerifyChoice] = React.useState(() => ({ ...snapshot.lastVerify }));
+      // 提交弹窗的两个开关：初值取上次用过的，点「进入」时再存回去。
+      const [submitPref, setSubmitPref] = React.useState(loadSubmitPref);
       const [anchor, setAnchor] = React.useState(null);
       const barRef = React.useRef(null);
       const panelRef = React.useRef(null);
@@ -592,11 +645,7 @@ window.__ModuleLoader__.load({
       };
 
       const toggleVerify = (id) => {
-        setVerifyChoice((current) =>
-          VERIFY_CHOICES.filter((item) =>
-            item.id === id ? !current.includes(id) : current.includes(item.id),
-          ).map((item) => item.id),
-        );
+        setVerifyChoice((current) => ({ ...current, [id]: !current[id] }));
       };
 
       /**
@@ -618,11 +667,21 @@ window.__ModuleLoader__.load({
         onChipClick(store, state, 2, { devSplit });
       };
 
+      // 三项都空着等于没选：宿主会 400，这里先把它变成一个说不通的按钮。
+      const verifyEmpty =
+        verifyChoice.unit !== true && verifyChoice.e2e !== true && verifyChoice.release !== true;
+
       const submitVerify = () => {
-        if (verifyChoice.length === 0) return;
+        if (verifyEmpty) return;
         store.rememberVerify(verifyChoice);
         closeDialog();
         onChipClick(store, state, 4, { verify: verifyChoice });
+      };
+
+      const submitCommit = () => {
+        saveSubmitPref(submitPref);
+        closeDialog();
+        onChipClick(store, state, 5, submitPref);
       };
 
       const onChip = (event, item) => {
@@ -643,10 +702,15 @@ window.__ModuleLoader__.load({
           return;
         }
         if (item.n === 4 && state.phase < 4) {
-          setVerifyChoice(
-            snapshot.lastVerify.length > 0 ? [...snapshot.lastVerify] : [...DEFAULT_VERIFY],
-          );
+          setVerifyChoice({ ...snapshot.lastVerify });
           setDialog('verify');
+          return;
+        }
+        // 还没预提交就先弹窗问两个开关。用 precommit 而不是 phase<5 判断：
+        // 模型自己 enter(5) 那条路径下阶段已经是五、却没经过弹窗，两个开关会永远没机会选。
+        if (item.n === 5 && state.precommit !== true) {
+          setSubmitPref(loadSubmitPref());
+          setDialog('commit');
           return;
         }
         onChipClick(store, state, item.n);
@@ -679,7 +743,8 @@ window.__ModuleLoader__.load({
         );
       });
 
-      const dialogTitle = dialog === 'dev' ? '阶段 2 怎么开发' : '阶段 4 跑哪些验证';
+      const dialogTitle =
+        dialog === 'dev' ? '阶段 2 怎么开发' : dialog === 'verify' ? '阶段 4 跑哪些验证' : '阶段 5 提交';
       const devOptions = [
         { split: false, label: '一次性完成', note: '按确认后的计划一口气做完，中间不停' },
         { split: true, label: '分两步', note: '先 2a 只做界面与演示数据，看完设计再进 2b 完整实现' },
@@ -711,61 +776,112 @@ window.__ModuleLoader__.load({
           ),
         );
 
-      const panel =
-        dialog === 'dev'
-          ? [
-              h('p', { key: 'title', className: 'vpb-panel-title' }, dialogTitle),
-              ...devOptions.map((item) =>
-                option(
-                  String(item.split),
-                  devSplit === item.split,
-                  () => setDevSplit(item.split),
-                  item.label,
-                  item.note,
-                  true,
-                ),
-              ),
-              h(
-                'div',
-                { key: 'actions', className: 'vpb-actions' },
-                h('button', { type: 'button', className: 'vpb-btn', onClick: closeDialog }, '取消'),
-                h(
-                  'button',
-                  { type: 'button', className: 'vpb-btn', 'data-primary': '', onClick: submitDev },
-                  '进入',
-                ),
-              ),
-            ]
-          : [
-              h('p', { key: 'title', className: 'vpb-panel-title' }, dialogTitle),
-              ...VERIFY_CHOICES.map((item) =>
-                option(
-                  item.id,
-                  verifyChoice.includes(item.id),
-                  () => toggleVerify(item.id),
-                  item.label,
-                  item.note,
-                  false,
-                ),
-              ),
-              h('p', { key: 'hint', className: 'vpb-hint' }, verifyChoice.length === 0 ? '至少选一种验证方式' : ''),
-              h(
-                'div',
-                { key: 'actions', className: 'vpb-actions' },
-                h('button', { type: 'button', className: 'vpb-btn', onClick: closeDialog }, '取消'),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'vpb-btn',
-                    'data-primary': '',
-                    disabled: verifyChoice.length === 0,
-                    onClick: submitVerify,
-                  },
-                  '进入',
-                ),
-              ),
-            ];
+      const actions = (onConfirm, disabled) =>
+        h(
+          'div',
+          { key: 'actions', className: 'vpb-actions' },
+          h('button', { type: 'button', className: 'vpb-btn', onClick: closeDialog }, '取消'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'vpb-btn',
+              'data-primary': '',
+              disabled: disabled ? true : undefined,
+              onClick: onConfirm,
+            },
+            '进入',
+          ),
+        );
+
+      const devPanel = [
+        h('p', { key: 'title', className: 'vpb-panel-title' }, dialogTitle),
+        ...devOptions.map((item) =>
+          option(
+            String(item.split),
+            devSplit === item.split,
+            () => setDevSplit(item.split),
+            item.label,
+            item.note,
+            true,
+          ),
+        ),
+        actions(submitDev, false),
+      ];
+
+      // 粒度切换贴在「单元测试」这一行的右侧：它是那个选项的属性，不是第四个选项。
+      // 容器用 radiogroup——里面两个按钮是 radio，宿主不是 radiogroup 的话读屏不报「第几项」。
+      const unitScopeSwitch = h(
+        'div',
+        { key: 'scope', className: 'vpb-scope', role: 'radiogroup', 'aria-label': '单元测试范围' },
+        ...UNIT_SCOPES.map((item) =>
+          h(
+            'button',
+            {
+              key: item.id,
+              type: 'button',
+              className: 'vpb-seg',
+              'data-vpb-option': '',
+              'data-active': verifyChoice.unitScope === item.id ? '' : undefined,
+              role: 'radio',
+              'aria-checked': verifyChoice.unitScope === item.id,
+              title: item.note,
+              onClick: () =>
+                setVerifyChoice((current) => ({ ...current, unitScope: item.id })),
+            },
+            item.label,
+          ),
+        ),
+      );
+
+      const verifyPanel = [
+        h('p', { key: 'title', className: 'vpb-panel-title' }, dialogTitle),
+        ...VERIFY_CHOICES.map((item) => {
+          const checked = verifyChoice[item.id] === true;
+          const row = option(
+            item.id,
+            checked,
+            () => toggleVerify(item.id),
+            item.label,
+            item.note,
+            false,
+          );
+          // 行容器恒定存在、key 也不变：勾选时若整行换 key 重挂，键盘焦点会掉回 body。
+          // 底色也提到行上，否则右侧那两档会像挂在框外。
+          return h(
+            'div',
+            { key: `row-${item.id}`, className: 'vpb-opt-row', 'data-checked': checked ? '' : undefined },
+            row,
+            item.id === 'unit' && checked ? unitScopeSwitch : null,
+          );
+        }),
+        h('p', { key: 'hint', className: 'vpb-hint' }, verifyEmpty ? '至少选一种验证方式' : ''),
+        actions(submitVerify, verifyEmpty),
+      ];
+
+      const commitPanel = [
+        h('p', { key: 'title', className: 'vpb-panel-title' }, dialogTitle),
+        option(
+          'markUntested',
+          submitPref.markUntested === true,
+          () => setSubmitPref((current) => ({ ...current, markUntested: !current.markUntested })),
+          '注明「未人工测试」',
+          '提交信息里写一行说明本次没经过人工验证',
+          false,
+        ),
+        option(
+          'autoPush',
+          submitPref.autoPush === true,
+          () => setSubmitPref((current) => ({ ...current, autoPush: !current.autoPush })),
+          '提交后自动推送',
+          '提交成功后直接 git push，不再单独确认',
+          false,
+        ),
+        h('p', { key: 'hint', className: 'vpb-hint' }, '确定后只是预提交，再点一次阶段条才真正提交'),
+        actions(submitCommit, false),
+      ];
+
+      const panel = dialog === 'dev' ? devPanel : dialog === 'verify' ? verifyPanel : commitPanel;
 
       return h(
         'div',

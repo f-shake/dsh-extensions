@@ -4,6 +4,8 @@ import {
   applyEnter,
   applyRequest,
   createState,
+  emptyVerify,
+  enterMessage,
   isValidPhase,
   normalizeOptions,
   planConfirm,
@@ -160,7 +162,7 @@ test("回退清掉目标阶段之后的跳过标记", () => {
   assert.deepEqual(state.skipped, [3]);
   const back = planConfirm(state, 2, START + 20);
   assert.equal(back.state.phase, 2);
-  assert.equal(back.message, "回到阶段 2（开发）重新走。");
+  assert.equal(back.message, "确认进入阶段 2（开发）。");
   assert.deepEqual(back.state.skipped, []);
 });
 
@@ -178,8 +180,10 @@ test("publicState 不泄露内部字段", () => {
   const view = publicState(state);
   assert.deepEqual(Object.keys(view).sort(), [
     "authorized",
+    "autoPush",
     "devMode",
     "devStep",
+    "markUntested",
     "pending",
     "phase",
     "precommit",
@@ -202,20 +206,24 @@ test("version 每次真实变更都前进", () => {
 
 test("重开进入阶段一：上一轮的验证方式与跳过项不跟着走", () => {
   let state = applyEnter(createState(START), 2, START);
-  state = planConfirm(state, 4, START + 10, 2000, { verify: ["unit", "e2e"] }).state;
+  state = planConfirm(state, 4, START + 10, 2000, {
+    verify: { unit: true, unitScope: "narrow", e2e: true },
+  }).state;
   assert.deepEqual(state.skipped, [3]);
-  assert.deepEqual(state.verify, ["unit", "e2e"]);
+  assert.deepEqual(state.verify, { unit: true, unitScope: "narrow", e2e: true, release: false });
   const restarted = applyEnter(state, 1, START + 20);
   assert.equal(restarted.phase, 1);
   assert.deepEqual(restarted.skipped, []);
-  assert.deepEqual(restarted.verify, []);
+  assert.deepEqual(restarted.verify, emptyVerify());
 });
 
 test("新建状态默认一次性完成、没有验证方式", () => {
   const state = createState(START);
   assert.equal(state.devMode, "single");
   assert.equal(state.devStep, null);
-  assert.deepEqual(state.verify, []);
+  assert.deepEqual(state.verify, emptyVerify());
+  assert.equal(state.markUntested, false);
+  assert.equal(state.autoPush, false);
 });
 
 test("点开发选一次性完成：状态与消息都按单步走", () => {
@@ -267,31 +275,34 @@ test("从 2a 直接走复核：消息不提 2b，阶段二也不算没走到", (
   assert.equal(result.state.devStep, null);
 });
 
-test("点验证选两种方式：状态记住选项，消息带上方式", () => {
+test("点验证选单元测试与端到端：状态记住选项，消息带上粒度", () => {
   const state = applyEnter(createState(START), 3, START);
-  const result = planConfirm(state, 4, START + 10, 2000, { verify: ["unit", "e2e"] });
+  const result = planConfirm(state, 4, START + 10, 2000, {
+    verify: { unit: true, unitScope: "narrow", e2e: true },
+  });
   assert.equal(result.state.phase, 4);
-  assert.deepEqual(result.state.verify, ["unit", "e2e"]);
+  assert.deepEqual(result.state.verify, { unit: true, unitScope: "narrow", e2e: true, release: false });
   assert.equal(
     result.message,
-    "确认进入阶段 4（验证）。验证方式：全量单元测试、端到端验证。按选定方式执行，不要再问我选哪种。",
+    "确认进入阶段 4（验证）。验证方式：单元测试（窄范围）、端到端验证。按选定方式执行，不要再问我选哪种。",
   );
 });
 
-test("验证方式可选「改动相关单元测试」：状态记住它，消息用同一个标签", () => {
+test("单元测试切到全量：状态与消息都带全量", () => {
   const state = applyEnter(createState(START), 3, START);
-  // planConfirm 不做排序，顺序由 HTTP 层的 normalizeOptions 保证；这里验标签映射。
-  const result = planConfirm(state, 4, START + 10, 2000, { verify: ["unit-scope", "e2e"] });
-  assert.deepEqual(result.state.verify, ["unit-scope", "e2e"]);
+  const result = planConfirm(state, 4, START + 10, 2000, {
+    verify: { unit: true, unitScope: "full", e2e: true },
+  });
+  assert.deepEqual(result.state.verify, { unit: true, unitScope: "full", e2e: true, release: false });
   assert.equal(
     result.message,
-    "确认进入阶段 4（验证）。验证方式：改动相关单元测试、端到端验证。按选定方式执行，不要再问我选哪种。",
+    "确认进入阶段 4（验证）。验证方式：单元测试（全量）、端到端验证。按选定方式执行，不要再问我选哪种。",
   );
 });
 
 test("前跳到阶段四时，消息只带验证方式，不提没走到的阶段", () => {
   const state = applyEnter(createState(START), 2, START);
-  const result = planConfirm(state, 4, START + 10, 2000, { verify: ["release"] });
+  const result = planConfirm(state, 4, START + 10, 2000, { verify: { release: true } });
   assert.deepEqual(result.state.skipped, [3]);
   assert.equal(
     result.message,
@@ -303,25 +314,27 @@ test("不带验证方式进阶段四：消息照旧，verify 保持原样", () =
   const state = applyEnter(createState(START), 3, START);
   const result = planConfirm(state, 4, START + 10);
   assert.equal(result.message, "确认进入阶段 4（验证）。");
-  assert.deepEqual(result.state.verify, []);
+  assert.deepEqual(result.state.verify, emptyVerify());
 });
 
 test("进入阶段五清空验证方式", () => {
   let state = applyEnter(createState(START), 3, START);
-  state = planConfirm(state, 4, START + 10, 2000, { verify: ["unit"] }).state;
+  state = planConfirm(state, 4, START + 10, 2000, { verify: { unit: true } }).state;
   const result = planConfirm(state, 5, START + 20);
-  assert.deepEqual(result.state.verify, []);
+  assert.deepEqual(result.state.verify, emptyVerify());
   assert.equal(result.state.precommit, true);
 });
 
 test("回退到阶段二把走法复位为一次性、并清掉验证方式", () => {
   let state = applyEnter(createState(START), 3, START);
-  state = planConfirm(state, 4, START + 10, 2000, { verify: ["unit", "e2e"] }).state;
+  state = planConfirm(state, 4, START + 10, 2000, {
+    verify: { unit: true, e2e: true },
+  }).state;
   const back = planConfirm(state, 2, START + 20);
   assert.equal(back.state.phase, 2);
   assert.equal(back.state.devMode, "single");
   assert.equal(back.state.devStep, null);
-  assert.deepEqual(back.state.verify, []);
+  assert.deepEqual(back.state.verify, emptyVerify());
 });
 
 test("工具 enter 一律按一次性完成记，弹框选过的走法不保留", () => {
@@ -333,17 +346,23 @@ test("工具 enter 一律按一次性完成记，弹框选过的走法不保留"
   assert.equal(entered.devStep, null);
 });
 
-test("normalizeOptions 接受合法组合并按固定顺序排", () => {
+test("normalizeOptions 接受合法组合并归一成验证方式状态", () => {
   assert.deepEqual(normalizeOptions(undefined), { ok: true, options: {} });
   assert.deepEqual(normalizeOptions({ devSplit: true }), { ok: true, options: { devSplit: true } });
-  assert.deepEqual(normalizeOptions({ verify: ["e2e", "unit", "e2e"] }), {
+
+  const basic = normalizeOptions({ verify: { unit: true, e2e: true } });
+  assert.equal(basic.ok, true);
+  assert.deepEqual(basic.options.verify, { unit: true, unitScope: "narrow", e2e: true, release: false });
+
+  // 粒度跟着单元测试自己走，不额外占一个勾选项。
+  const full = normalizeOptions({ verify: { unit: true, unitScope: "full" } });
+  assert.equal(full.ok, true);
+  assert.equal(full.options.verify.unitScope, "full");
+
+  // 提交弹窗的两个开关原样透传。
+  assert.deepEqual(normalizeOptions({ markUntested: true, autoPush: true }), {
     ok: true,
-    options: { verify: ["unit", "e2e"] },
-  });
-  // 两种单测粒度都在白名单里，顺序仍由 VERIFY_METHODS 决定。
-  assert.deepEqual(normalizeOptions({ verify: ["release", "unit-scope", "unit"] }), {
-    ok: true,
-    options: { verify: ["unit", "unit-scope", "release"] },
+    options: { markUntested: true, autoPush: true },
   });
 });
 
@@ -355,13 +374,74 @@ test("normalizeOptions 拒绝非法组合", () => {
     { verify: [] },
     { verify: ["unit", "unknown"] },
     { verify: [1] },
+    { verify: { unit: "yes" } },
+    { verify: { unitScope: "huge" } },
+    { verify: { unit: false, e2e: false, release: false } },
+    { markUntested: 1 },
+    { autoPush: "yes" },
   ]) {
     assert.equal(normalizeOptions(raw).ok, false, JSON.stringify(raw));
   }
 });
 
-test("verifyLabels 把 id 翻成中文，未知 id 原样保留", () => {
-  assert.equal(verifyLabels(["unit", "release"]), "全量单元测试、发布测试");
-  assert.equal(verifyLabels(["unit-scope"]), "改动相关单元测试");
-  assert.equal(verifyLabels(["nope"]), "nope");
+test("verifyLabels 按勾选取中文，单元测试带粒度", () => {
+  assert.equal(verifyLabels({ unit: true, unitScope: "full", release: true }), "单元测试（全量）、发布测试");
+  assert.equal(verifyLabels({ unit: true, unitScope: "narrow" }), "单元测试（窄范围）");
+  assert.equal(verifyLabels({}), "");
+  // 旧存档是字符串数组，读出来不该因为形状变了就显示成空。
+  assert.equal(verifyLabels(["unit"]), "单元测试（全量）");
+  assert.equal(verifyLabels(["unit-scope", "e2e"]), "单元测试（窄范围）、端到端验证");
+});
+
+test("阶段转移文案只由目标阶段决定：往前与往回是同一句", () => {
+  const forward = planConfirm(applyEnter(createState(START), 1, START), 2, START + 10);
+  const backwards = planConfirm(applyEnter(createState(START), 4, START), 2, START + 10);
+  assert.equal(forward.message, backwards.message);
+  assert.equal(forward.message, enterMessage(2));
+  // 方向词一个都不能留：条上看到「进入阶段 2」就够，回退是流程概念，不是给用户的文案。
+  for (const word of ["回到", "回退", "返回", "退回"]) {
+    assert.ok(!backwards.message.includes(word), backwards.message);
+  }
+});
+
+test("往前跳与往回跳落到的同一阶段，状态也一致", () => {
+  const forward = planConfirm(applyEnter(createState(START), 1, START), 3, START + 10).state;
+  const backwards = planConfirm(applyEnter(createState(START), 5, START), 3, START + 10).state;
+  assert.equal(forward.phase, backwards.phase);
+  // 跳过项只跟来路有关，与文案无关，这里只验证两者互不污染。
+  assert.deepEqual(forward.skipped, [2]);
+  assert.deepEqual(backwards.skipped, []);
+});
+
+test("进入阶段五时两个提交开关跟着状态走，授权那一跳不再弹窗", () => {
+  const state = applyEnter(createState(START), 4, START);
+  const precommit = planConfirm(state, 5, START + 10, 2000, { markUntested: true, autoPush: true });
+  assert.equal(precommit.state.precommit, true);
+  assert.equal(precommit.state.markUntested, true);
+  assert.equal(precommit.state.autoPush, true);
+  assert.match(precommit.message, /未人工测试：本次提交未经过人工验证/);
+
+  const authorized = planConfirm(precommit.state, 5, START + 10 + 2000);
+  assert.match(authorized.message, /git push/);
+});
+
+test("没勾开关时预提交与授权消息都不提它们", () => {
+  const state = applyEnter(createState(START), 4, START);
+  const precommit = planConfirm(state, 5, START + 10);
+  assert.equal(precommit.state.markUntested, false);
+  assert.equal(precommit.state.autoPush, false);
+  assert.ok(!precommit.message.includes("未人工测试"));
+
+  const authorized = planConfirm(precommit.state, 5, START + 10 + 2000);
+  assert.equal(authorized.message, "授权提交：按上面的提交信息执行 git commit。");
+});
+
+test("离开阶段五去别的阶段会清掉提交开关", () => {
+  const precommit = planConfirm(applyEnter(createState(START), 4, START), 5, START + 10, 2000, {
+    markUntested: true,
+    autoPush: true,
+  }).state;
+  const back = planConfirm(precommit, 3, START + 20);
+  assert.equal(back.state.markUntested, false);
+  assert.equal(back.state.autoPush, false);
 });
