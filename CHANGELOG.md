@@ -26,6 +26,20 @@
 
 ---
 
+## 2026-12-15 · 新技能720yun-panorama：720云全景图下载并重建为2:1
+
+**部件**：`skills/720yun-panorama`（`SKILL.md`、`scripts/720yun_panorama.py`、`scripts/tests/test_720yun_panorama.py`）
+
+**变了什么**
+
+- 新增技能：从720yun作品页的`window.__INITIAL_STATE__`里取XML，按最高级立方体瓦片下载六面拼图，再用本机`krpanotools`的`cubetosphere`转成2:1全景图（默认输出为面边长的4倍、JPEG质量95、4:4:4）。支持多场景、补零模板和尾片。
+- 图床会拦截不认的客户端栈：不解验证码、不伪造cookie；默认走系统`curl.exe`（没有`curl`时用`urllib`），正常UA+Referer、4并发、全局最小间隔0.1秒，失败退避，连续8次限流/挑战/异常就熔断。
+- 公开页面只到最高级立方体瓦片，不是作者工作台里的上传原件；查看器热点标注不会进图。带18项单测。
+
+**要动手**：在要把技能装上的机器上跑`.\scripts\sync-skills.ps1`，新会话或下一轮加载后生效，不用重启dsh。
+
+---
+
 ## 2026-11-14 · typo-proof：重新检查不再拿缓存交差
 
 **部件**：`plugins/typo-proof`（`client.js`、`index.js`、`lib/pipeline.js`、`README.md`）

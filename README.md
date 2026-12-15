@@ -7,7 +7,7 @@ dsh-extensions/
 ├── dsh-remote-android/        Android 客户端：远程访问 DSH 实例（Kotlin + Compose + WebView）
 ├── dsh-auth/                  DSH 公网访问网关：密码 + TOTP 双因子（Python / FastAPI）
 ├── dsh-host/                  本机实例的启动与接入：启动器、防火墙/portproxy、profile patch
-├── skills/                    技能源文件（同步到 ~/.dsh/skills 生效）：vibe coding 系列 + notify-mail + asr-repair + screenshot-triage
+├── skills/                    技能源文件（同步到 ~/.dsh/skills 生效）：vibe coding 系列 + notify-mail + asr-repair + screenshot-triage + 720yun-panorama
 ├── scripts/                   跨机同步用：技能同步（sync-skills.ps1）、更新检查（check-updates.ps1）
 └── plugins/                   DSH 客户端插件（Cordis bundle）
     ├── session-activity-order/ 侧栏排序：活跃工作区/会话自动置顶
@@ -156,7 +156,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 
 ## skills
 
-六个技能的源文件：
+七个技能的源文件：
 
 - `vibe-coding`、`grilling`、`review-and-fix-cycle`：原来在 OneDrive 的独立仓库里，现并入本仓库统一版本管理
 - `notify-mail`：原只存在于 `~/.dsh/skills/`（无源仓库），已收进来当唯一源。正文里的路径仍写
@@ -169,6 +169,8 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
   只做**搬移**到 `<目录>\.deleted\<批次>\` 并留 `manifest.json`（可 `-Mode restore` 还原），从不真删；
   批次内由人过目后手动清。`inventory.ps1` 只读元数据不碰图（避免触发 OneDrive 下载），
   识别图由子智能体分批跑，`triage.ps1` 默认 dry-run，只搬 `verdict=trash`。
+- `720yun-panorama`：从720yun作品页下载公开全景瓦片，拼六面后用本机krpano转成2:1全景原图
+  （用户说的“1:2原图”）。带限速、退避与熔断，不绕过验证码；详见技能正文。
 
 **按复制方式安装时**，本仓库是「源」、`~/.dsh/skills/` 是「副本」——改这里的文件不会自动生效，必须同步；本机现在装的是目录联接，改仓库即时生效（见下方注意）。
 
@@ -181,7 +183,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 脚本不碰不归本仓库管理的技能（同一目录下由各自项目维护的那些）；`~/.agents/skills/` 是另一个
 技能根，也不在它的扫描范围里。
 
-> 注意：本机这六个技能装的是**目录联接**（junction），不是副本。跑上面的脚本会先把联接删掉、
+> 注意：本机这七个技能装的是**目录联接**（junction），不是副本。跑上面的脚本会先把联接删掉、
 > 再拷一份新副本——之后改仓库就不再生效。恢复：删掉 `~/.dsh/skills/<名>`，再用
 > `New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\skills\<名>" -Target <仓库路径>` 重建。
 
@@ -192,7 +194,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 几个约束（来自 DSH 的 skill 发现规则）：
 
 - **目录结构必须是 `skills/<name>/SKILL.md`**，发现深度只有一层，不支持嵌套 `**/SKILL.md`；bundle 内部的 `references/` 随意嵌套
-- 用**复制**或 **Windows 目录联接（junction）**：junction 已实测可被发现（本机六个技能即 junction）。真符号链接不要用——不同平台/版本的发现行为不一致，且没有收益
+- 用**复制**或 **Windows 目录联接（junction）**：junction 已实测可被发现（本机七个技能即 junction）。真符号链接不要用——不同平台/版本的发现行为不一致，且没有收益
 - 必须**先删后拷**：直接覆盖会留下上一版已删除的文件
 - DSH 监视 `~/.dsh/skills/`，改完即生效；正文每次加载重读，不必重启
 
