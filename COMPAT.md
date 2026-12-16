@@ -117,3 +117,4 @@ Start-ScheduledTask -TaskName DshRestartOnce   # 20 秒后停旧起新
 - **客户端插件改动不用重启**：bundle 带内容哈希 `&rev=`，刷新就换；有宿主半边的（`payload-diet`、`background-send`、`deliver`、`git-panel`、`typo-proof`、`vibe-phase-bar`、`dsh-mnemon`）必须重启。
 - **`dsh-mnemon` 的记忆空间需要外部后端**：默认 provider 要全局装 `@mnemon-dev/mnemon` CLI；不装时只有 runtime 记忆与项目文档可用，`MEMORY.md` 满了会归档到本地文件而不是记忆空间。
 - **0.2.2 默认关掉了两项防护**：`applyPatch`（这套 Web 组合里仍是 false）和 `fs-observation-policy` 的「先读后写」。改文件前要不要打开，按场景决定。
+- **远程访问频繁重连（2026-12-16）**：`dsh-api-gateway` 默认2秒心跳、连续漏2次即断；经weft隧道和手机链路时Pong排在下行大包后面会被误杀（约4–6秒），断线后重拉1–3MB状态又形成循环。已在aa profile的`cordis.patch.yml`给`typert-gateway`配`websocketHeartbeatIntervalMs: 30000`，HMR自动重载生效，不用重启。证据与细节见[docs/notes/2026-12-16-remote-websocket-heartbeat.md](docs/notes/2026-12-16-remote-websocket-heartbeat.md)。
