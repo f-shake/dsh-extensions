@@ -65,6 +65,54 @@ function textOf(node) {
   return "";
 }
 
+/**
+ * 造一条图测试用的提交。
+ * @param {string} sha - 完整 hash。
+ * @param {string} subject - 标题。
+ * @param {string[]} [parents] - 父提交 hash。
+ * @param {string[]} [refs] - 引用。
+ * @returns {object} 提交。
+ */
+function graphCommit(sha, subject, parents = [], refs = []) {
+  return {
+    sha,
+    shortSha: sha.slice(0, 7),
+    author: "autod",
+    time: 1700000000,
+    parents,
+    refs,
+    subject,
+    body: "",
+    bodyTruncated: false,
+  };
+}
+
+/**
+ * 把跨 VM 对象转成本 realm 的普通值，避免 deepEqual 因原型不同而误判。
+ * @param {unknown} value - 待转换的值。
+ * @returns {unknown} JSON 往返后的值。
+ */
+function plain(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * 展开函数组件，得到纯宿主节点树，便于断言渲染出的 class 名。
+ * @param {unknown} node - 节点。
+ * @returns {unknown} 宿主节点树。
+ */
+function renderStatic(node) {
+  if (node === null || node === undefined || node === false || node === true) return null;
+  if (Array.isArray(node)) return node.map(renderStatic).filter((child) => child !== null);
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (typeof node.type === "function") return renderStatic(node.type(node.props ?? {}));
+  return {
+    type: node.type,
+    props: node.props ?? {},
+    children: (node.children ?? []).map(renderStatic).filter((child) => child !== null),
+  };
+}
+
 test("apply 注册 Git 页面类型、引导入口与正文", () => {
   const { exports } = loadClient();
   assert.deepEqual(Array.from(exports.inject), ["slots", "sidebarRightTabs"]);
@@ -293,6 +341,8 @@ test("ViewSwitch 把两个视图画成 tab 并标出当前选中", () => {
   assert.equal(buttons[0].props["aria-selected"], false);
   assert.equal(buttons[1].props["aria-selected"], true);
   assert.match(textOf(buttons[1]), /历史/);
+  assert.match(textOf(buttons[0]), /改动/);
+  assert.match(textOf(buttons[1]), /历史/);
 });
 
 test("BranchPicker 按分组列出分支并按输入过滤", () => {
@@ -340,32 +390,6 @@ test("BranchPicker 无匹配时给出提示", () => {
     onClose: () => {},
   });
   assert.match(textOf(tree), /没有匹配的分支/);
-});
-
-test("CommitRow 渲染短 hash、标题与作者，展开后显示详情", () => {
-  const { exports } = loadClient();
-  const commit = {
-    sha: "0a36669625924b469d1a8ae1bea7320e6c3d92eb",
-    shortSha: "0a36669",
-    author: "autod",
-    time: 1700000000,
-    parents: ["5387b99"],
-    refs: ["HEAD -> main"],
-    subject: "plugin(git-panel): 增加历史视图",
-    body: "第一行\n第二行",
-    bodyTruncated: false,
-  };
-  const collapsed = textOf(exports.internals.CommitRow({ commit, expanded: false, onToggle: () => {} }));
-  assert.match(collapsed, /0a36669/);
-  assert.match(collapsed, /增加历史视图/);
-  assert.match(collapsed, /autod/);
-  assert.doesNotMatch(collapsed, /父提交/);
-
-  const expanded = textOf(exports.internals.CommitRow({ commit, expanded: true, onToggle: () => {} }));
-  assert.match(expanded, /父提交/);
-  assert.match(expanded, /5387b99/);
-  assert.match(expanded, /第一行/);
-  assert.match(expanded, /HEAD -> main/);
 });
 
 test("HistoryView 空仓库与有提交两种状态", () => {
@@ -454,6 +478,206 @@ test("HistoryView 读取失败时给出重试", () => {
     }),
   );
   assert.match(text, /重试/);
+});
+
+test("layoutGraph 线性历史保持单 lane，父提交接回原线", () => {
+  const { exports } = loadClient();
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+  const { rows, laneCount } = exports.internals.layoutGraph([
+    graphCommit(a, "a", [b]),
+    graphCommit(b, "b"),
+  ]);
+  assert.equal(laneCount, 1);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].lane, 0);
+  assert.equal(rows[0].isMerge, false);
+  assert.deepEqual(plain(rows[0].outgoing), [{ lane: 0, color: 0 }]);
+  assert.deepEqual(plain(rows[1].incoming), [{ lane: 0, color: 0 }]);
+});
+
+test("layoutGraph 合并提交分出两条 lane，第二个子提交汇入父提交的线", () => {
+  const { exports } = loadClient();
+  const merge = "a".repeat(40);
+  const main = "b".repeat(40);
+  const topic = "c".repeat(40);
+  const base = "d".repeat(40);
+  const { rows, laneCount } = exports.internals.layoutGraph([
+    graphCommit(merge, "merge", [main, topic]),
+    graphCommit(main, "main", [base]),
+    graphCommit(topic, "topic", [base]),
+    graphCommit(base, "base"),
+  ]);
+  assert.equal(laneCount, 2);
+  assert.equal(rows[0].isMerge, true);
+  assert.deepEqual(plain(rows[0].outgoing.map((edge) => edge.lane)), [0, 1]);
+  assert.equal(rows[1].lane, 0);
+  assert.deepEqual(plain(rows[2].incoming), [{ lane: 1, color: 1 }]);
+  assert.deepEqual(plain(rows[2].outgoing), [{ lane: 0, color: 0 }]);
+  assert.deepEqual(plain(rows[2].continuations), [{ lane: 0, color: 0 }]);
+  assert.deepEqual(plain(rows[3].incoming), [{ lane: 0, color: 0 }]);
+});
+
+test("layoutGraph 章鱼合并为每个父提交分配 lane", () => {
+  const { exports } = loadClient();
+  const merge = "a".repeat(40);
+  const parents = ["b", "c", "d"].map((letter) => letter.repeat(40));
+  const { rows, laneCount } = exports.internals.layoutGraph([
+    graphCommit(merge, "merge", parents),
+    ...parents.map((parent) => graphCommit(parent, parent)),
+  ]);
+  assert.equal(laneCount, 3);
+  assert.deepEqual(plain(rows[0].outgoing.map((edge) => edge.lane)), [0, 1, 2]);
+  assert.equal(rows[0].isMerge, true);
+});
+
+test("layoutGraph 用 7 位前缀接上子提交，并把未加载的父提交留在悬空 lane", () => {
+  const { exports } = loadClient();
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+  const missing = "f".repeat(40);
+  const { rows } = exports.internals.layoutGraph([
+    graphCommit(a, "a", [b.slice(0, 7)]),
+    graphCommit(b, "b", [missing]),
+  ]);
+  assert.deepEqual(plain(rows[1].incoming.map((edge) => edge.lane)), [0]);
+  assert.deepEqual(plain(rows[1].outgoing.map((edge) => edge.lane)), [0]);
+});
+
+test("layoutGraph 对空列表返回空布局", () => {
+  const { exports } = loadClient();
+  assert.deepEqual(plain(exports.internals.layoutGraph([])), { rows: [], laneCount: 0 });
+});
+
+test("laneWidthFor 在并行分支增多时收窄线宽", () => {
+  const { exports } = loadClient();
+  assert.equal(exports.internals.laneWidthFor(1), 12);
+  assert.equal(exports.internals.laneWidthFor(11), 12);
+  assert.equal(exports.internals.laneWidthFor(13), 10);
+  assert.equal(exports.internals.laneWidthFor(40), 4);
+});
+
+test("parseRefs 区分当前分支、远程分支与标签", () => {
+  const { exports } = loadClient();
+  const kinds = new Map([
+    ["master", "local"],
+    ["origin/master", "remote"],
+    ["feat/x", "local"],
+  ]);
+  const refs = exports.internals.parseRefs(["HEAD -> master", "origin/master", "tag: v1.0", "feat/x"], kinds);
+  assert.deepEqual(
+    plain(refs.map((ref) => [ref.label, ref.kind, ref.current])),
+    [
+      ["master", "local", true],
+      ["origin/master", "remote", false],
+      ["v1.0", "tag", false],
+      ["feat/x", "local", false],
+    ],
+  );
+});
+
+test("BranchPicker 总是给出全部分支入口", () => {
+  const { exports } = loadClient();
+  const tree = textOf(
+    exports.internals.BranchPicker({
+      state: {
+        loading: false,
+        error: null,
+        data: {
+          current: { name: "main", detached: false },
+          branches: [{ kind: "local", name: "main", time: 1700000000, current: true }],
+          truncated: false,
+        },
+      },
+      filter: "",
+      onFilter: () => {},
+      selected: "*",
+      onSelect: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(tree, /选择分支范围/);
+  assert.match(tree, /全部分支/);
+  assert.match(tree, /并排显示/);
+});
+
+test("BranchPicker 分离头时给出当前HEAD入口", () => {
+  const { exports } = loadClient();
+  const tree = textOf(
+    exports.internals.BranchPicker({
+      state: {
+        loading: false,
+        error: null,
+        data: {
+          current: { name: "", detached: true, sha: "abc1234" },
+          branches: [{ kind: "local", name: "main", time: 1700000000, current: false }],
+          truncated: false,
+        },
+      },
+      filter: "",
+      onFilter: () => {},
+      selected: "HEAD",
+      onSelect: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(tree, /当前检出/);
+  assert.match(tree, /detached@abc1234/);
+  assert.match(tree, /全部分支/);
+});
+
+test("GraphView 画出合并节点、引用标签，并在展开时显示提交详情", () => {
+  const { exports } = loadClient();
+  const merge = "a".repeat(40);
+  const main = "b".repeat(40);
+  const topic = "c".repeat(40);
+  const tree = exports.internals.GraphView({
+    commits: {
+      items: [
+        graphCommit(merge, "合并分支", [main, topic], ["HEAD -> master", "origin/master"]),
+        graphCommit(main, "主分支提交"),
+        graphCommit(topic, "功能分支提交", [], ["topic"]),
+      ],
+    },
+    branchKinds: new Map([
+      ["master", "local"],
+      ["origin/master", "remote"],
+      ["topic", "local"],
+    ]),
+    expandedSha: merge,
+    onExpand: () => {},
+  });
+  const text = textOf(tree);
+  assert.match(text, /合并分支/);
+  assert.match(text, /主分支提交/);
+  assert.match(text, /功能分支提交/);
+  assert.match(text, /master/);
+  assert.match(text, /origin\/master/);
+  assert.match(text, /父提交/);
+  const json = JSON.stringify(renderStatic(tree));
+  assert.match(json, /gp-gnode-merge/);
+  assert.match(json, /gp-graph-svg/);
+  assert.match(json, /gp-ref-current/);
+});
+
+test("GraphView 把图形列总宽封顶，lane 很多也不挤压提交文字列", () => {
+  const { exports } = loadClient();
+  const items = Array.from({ length: 40 }, (_, index) =>
+    graphCommit(
+      `${String(index).padStart(2, "0")}`.repeat(20),
+      `并行提交 ${index}`,
+      // 每条悬空分支指向一个未加载的父提交，否则没有父提交的根节点会立刻释放 lane。
+      [`${String(index + 40).padStart(2, "0")}`.repeat(20)],
+    ),
+  );
+  const tree = exports.internals.GraphView({
+    commits: { items },
+    branchKinds: new Map(),
+    expandedSha: null,
+    onExpand: () => {},
+  });
+  const root = renderStatic(tree);
+  assert.equal(root.props.style["--gp-graph-w"], "132px");
 });
 
 test("relativeTime 与 absoluteTime 的时间格式", () => {
@@ -624,8 +848,9 @@ function mountPanel(fetchImpl) {
     console,
     URLSearchParams,
     fetch: (url, options) => {
-      calls.push(String(url));
-      return fetchImpl(String(url), options);
+      const text = String(url);
+      calls.push(text);
+      return fetchImpl(text, options);
     },
     AbortController,
     setTimeout,
@@ -729,10 +954,40 @@ function commitsResponse(url, total) {
   const skip = Number(search.get('skip') ?? 0);
   const page = [];
   for (let index = skip; index < Math.min(skip + 50, total); index += 1) page.push(commitAt(index));
-  return jsonResponse({ ok: true, branch: 'master', skip, limit: 50, commits: page, hasMore: skip + page.length < total });
+  return jsonResponse({
+    ok: true,
+    branch: 'master',
+    skip,
+    limit: 50,
+    all: search.get('scope') === 'all',
+    commits: page,
+    hasMore: skip + page.length < total,
+  });
 }
 
-test("GitBody 切到历史视图会拉分支与提交，并渲染提交行", async () => {
+/**
+ * 造一个固定的提交集合响应，供历史页签的分支图测试使用。
+ * @param {string} url - 请求地址。
+ * @param {object[]} commits - 提交集合。
+ * @param {boolean} all - 宿主是否宣称支持全部分支。
+ * @returns {object} 响应。
+ */
+function graphCommitsResponse(url, commits, all) {
+  const search = new URLSearchParams(url.split('?')[1] ?? '');
+  const skip = Number(search.get('skip') ?? 0);
+  const page = commits.slice(skip, skip + 50);
+  return jsonResponse({
+    ok: true,
+    branch: 'master',
+    skip,
+    limit: 50,
+    all,
+    commits: page,
+    hasMore: skip + page.length < commits.length,
+  });
+}
+
+test("GitBody 切到历史视图会拉分支与提交，并渲染提交图", async () => {
   const panel = mountPanel(async (url) => {
     if (url.startsWith('/git-panel/status')) {
       return jsonResponse({ ok: true, isRepo: true, repo: 'r', root: 'D:/repo', total: 0, truncated: false, branch: { name: 'master', detached: false, empty: false, ahead: 0, behind: 0 }, files: [] });
@@ -834,7 +1089,7 @@ test("分支浮层支持键盘选择，并标出当前分支", async () => {
   await panel.settle();
   panel.click('历史');
   await panel.settle();
-  panel.click('master');
+  panel.click('全部分支');
   await panel.settle();
 
   assert.match(panel.text(), /当前/);
@@ -842,6 +1097,8 @@ test("分支浮层支持键盘选择，并标出当前分支", async () => {
   assert.ok(dialog !== null, '浮层应已打开');
 
   dialog.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
+  await panel.settle();
+  panel.find('gp-branch-pop').props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
   await panel.settle();
   panel.find('gp-branch-pop').props.onKeyDown({ key: 'Enter', preventDefault() {} });
   await panel.settle();
@@ -891,4 +1148,146 @@ test("已有数据时刷新失败会显示内联错误条并保留旧内容", ()
   assert.match(text, /网络失败/);
   assert.match(text, /重试/);
   assert.match(text, /旧提交/);
+});
+
+test("GitBody 历史页签默认拉全部分支并画出合并环与引用", async () => {
+  const merge = "a".repeat(40);
+  const main = "b".repeat(40);
+  const topic = "c".repeat(40);
+  const items = [
+    graphCommit(merge, "合并分支", [main, topic], ["HEAD -> master", "origin/master"]),
+    graphCommit(main, "主分支提交"),
+    graphCommit(topic, "功能分支提交", [], ["topic"]),
+  ];
+  const panel = mountPanel(async (url) => {
+    if (url.startsWith('/git-panel/status')) {
+      return jsonResponse({ ok: true, isRepo: true, repo: 'r', root: 'D:/repo', total: 0, truncated: false, branch: { name: 'master', detached: false, empty: false, ahead: 0, behind: 0 }, files: [] });
+    }
+    if (url.startsWith('/git-panel/branches')) {
+      return jsonResponse({
+        ok: true,
+        root: 'D:/repo',
+        current: { name: 'master', detached: false, sha: merge },
+        branches: [
+          { kind: 'local', name: 'master', current: true, time: 1700000000, upstream: null, sha: merge },
+          { kind: 'local', name: 'topic', current: false, time: 1700000000, upstream: null, sha: topic },
+          { kind: 'remote', name: 'origin/master', current: false, time: 1700000000, upstream: null, sha: merge },
+        ],
+        truncated: false,
+      });
+    }
+    if (url.startsWith('/git-panel/commits')) return graphCommitsResponse(url, items, true);
+    throw new Error(`unexpected ${url}`);
+  });
+
+  await panel.settle();
+  panel.click('历史');
+  await panel.settle();
+  const text = textOf(panel.find('gp-pane-on'));
+  assert.match(text, /全部分支/);
+  assert.match(text, /合并分支/);
+  assert.match(text, /主分支提交/);
+  assert.match(text, /功能分支提交/);
+  assert.match(text, /origin\/master/);
+  assert.ok(panel.find('gp-gnode-merge'));
+  const commitCalls = panel.calls.filter((url) => url.startsWith('/git-panel/commits'));
+  assert.equal(commitCalls.length, 1);
+  assert.match(commitCalls[0], /scope=all/);
+  assert.match(commitCalls[0], /branch=HEAD/);
+});
+
+test("GitBody 历史页签在分支较多时默认当前分支", async () => {
+  const main = "b".repeat(40);
+  const items = [graphCommit(main, "主分支提交")];
+  const branches = [{ kind: 'local', name: 'master', current: true, time: 1700000000, upstream: null, sha: main }];
+  for (let index = 0; index < 10; index += 1) {
+    branches.push({ kind: 'local', name: `topic-${index}`, current: false, time: 1700000000, upstream: null, sha: main });
+  }
+  const panel = mountPanel(async (url) => {
+    if (url.startsWith('/git-panel/status')) {
+      return jsonResponse({ ok: true, isRepo: true, repo: 'r', root: 'D:/repo', total: 0, truncated: false, branch: { name: 'master', detached: false, empty: false, ahead: 0, behind: 0 }, files: [] });
+    }
+    if (url.startsWith('/git-panel/branches')) {
+      return jsonResponse({ ok: true, root: 'D:/repo', current: { name: 'master', detached: false, sha: main }, branches, truncated: false });
+    }
+    if (url.startsWith('/git-panel/commits')) return graphCommitsResponse(url, items, false);
+    throw new Error(`unexpected ${url}`);
+  });
+
+  await panel.settle();
+  panel.click('历史');
+  await panel.settle();
+  const commitCalls = panel.calls.filter((url) => url.startsWith('/git-panel/commits'));
+  assert.equal(commitCalls.length, 1);
+  assert.doesNotMatch(commitCalls[0], /scope=all/);
+  assert.match(commitCalls[0], /branch=master/);
+  assert.match(textOf(panel.find('gp-pane-on')), /主分支提交/);
+});
+
+test("GitBody 历史页签对不认 scope=all 的旧宿主给出降级提示", async () => {
+  const main = "b".repeat(40);
+  const items = [graphCommit(main, "主分支提交")];
+  const panel = mountPanel(async (url) => {
+    if (url.startsWith('/git-panel/status')) {
+      return jsonResponse({ ok: true, isRepo: true, repo: 'r', root: 'D:/repo', total: 0, truncated: false, branch: { name: 'master', detached: false, empty: false, ahead: 0, behind: 0 }, files: [] });
+    }
+    if (url.startsWith('/git-panel/branches')) {
+      return jsonResponse({
+        ok: true,
+        root: 'D:/repo',
+        current: { name: 'master', detached: false, sha: main },
+        branches: [
+          { kind: 'local', name: 'master', current: true, time: 1700000000, upstream: null, sha: main },
+          { kind: 'local', name: 'topic', current: false, time: 1700000000, upstream: null, sha: main },
+        ],
+        truncated: false,
+      });
+    }
+    if (url.startsWith('/git-panel/commits')) return graphCommitsResponse(url, items, false);
+    throw new Error(`unexpected ${url}`);
+  });
+
+  await panel.settle();
+  panel.click('历史');
+  await panel.settle();
+  const text = textOf(panel.find('gp-pane-on'));
+  assert.match(text, /当前宿主版本不支持全部分支，暂时只显示当前HEAD/);
+  assert.match(text, /主分支提交/);
+  const commitCalls = panel.calls.filter((url) => url.startsWith('/git-panel/commits'));
+  assert.equal(commitCalls.length, 1);
+  assert.match(commitCalls[0], /branch=HEAD/);
+});
+
+test("历史页签加载更多会追加下一页", async () => {
+  const items = Array.from({ length: 120 }, (_, index) => {
+    const commit = commitAt(index);
+    return { ...commit, parents: index + 1 < 120 ? [`sha-${index + 1}`] : [] };
+  });
+  const panel = mountPanel(async (url) => {
+    if (url.startsWith('/git-panel/status')) {
+      return jsonResponse({ ok: true, isRepo: true, repo: 'r', root: 'D:/repo', total: 0, truncated: false, branch: { name: 'master', detached: false, empty: false, ahead: 0, behind: 0 }, files: [] });
+    }
+    if (url.startsWith('/git-panel/branches')) {
+      return jsonResponse({
+        ok: true,
+        root: 'D:/repo',
+        current: { name: 'master', detached: false, sha: 'sha-0' },
+        branches: [
+          { kind: 'local', name: 'master', current: true, time: 1700000000, upstream: null, sha: 'sha-0' },
+          { kind: 'local', name: 'topic', current: false, time: 1700000000, upstream: null, sha: 'sha-0' },
+        ],
+        truncated: false,
+      });
+    }
+    if (url.startsWith('/git-panel/commits')) return graphCommitsResponse(url, items, true);
+    throw new Error(`unexpected ${url}`);
+  });
+
+  await panel.settle();
+  panel.click('历史');
+  await panel.settle();
+  assert.match(textOf(panel.find('gp-pane-on')), /提交 0/);
+  panel.click('加载更多');
+  await panel.settle();
+  assert.match(textOf(panel.find('gp-pane-on')), /提交 99/);
 });

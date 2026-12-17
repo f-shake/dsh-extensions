@@ -26,6 +26,20 @@
 
 ---
 
+## 2026-12-17 · git-panel：历史页签直接显示分支图
+
+**部件**：`plugins/git-panel`（`index.js`、`client.js`、`README.md`、`test/host.test.js`、`test/client.test.js`）
+
+**变了什么**
+
+- 现有Git面板的“历史”页签改为直接显示分支图（入口不变）：按拓扑顺序并排画分支线，合并提交用空心环；提交行带分支 / 远程 / 标签引用，点开可看详情。面板仍只有“改动 / 历史”两个页签。
+- 分支选择器新增“全部分支”；分支不超过10条时默认并排显示，超过时默认当前分支。全部分支走新的`scope=all`宿主接口；分离头时仍可单独选当前HEAD。
+- 提交接口回传完整父提交hash并使用`--topo-order`；宿主未重启时历史页签会自动按当前HEAD降级并提示。
+
+**要动手**：重启dsh（`/git-panel/commits`接口改了；重启后“全部分支”才完整可用）。
+
+---
+
 ## 2026-12-15 · 新技能720yun-panorama：720云全景图下载并重建为2:1
 
 **部件**：`skills/720yun-panorama`（`SKILL.md`、`scripts/720yun_panorama.py`、`scripts/tests/test_720yun_panorama.py`）

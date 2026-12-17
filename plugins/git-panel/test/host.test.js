@@ -420,7 +420,7 @@ test("parseLog 容忍正文换行、空正文与多父提交", () => {
   const commits = parseLog(stdout);
   assert.equal(commits.length, 2);
   assert.equal(commits[0].body, "body line 1\nbody line 2");
-  assert.deepEqual(commits[0].parents, ["bbbbbbb", "ccccccc"]);
+  assert.deepEqual(commits[0].parents, ["b".repeat(40), "c".repeat(40)]);
   assert.deepEqual(commits[0].refs, ["HEAD -> main", "origin/main"]);
   assert.equal(commits[0].subject, "subject line");
   assert.deepEqual(commits[1].parents, []);
@@ -495,6 +495,58 @@ test("readCommits 分页、hasMore 与白名单", async () => {
   assert.equal(head.commits.length, 1);
 });
 
+test("readCommits 的 all 模式覆盖其它分支并返回完整父提交", async () => {
+  const directory = createRepository();
+  const git = (...args) => execFileSync("git", args, { cwd: directory, stdio: "ignore" });
+  const main = (await readBranches(directory)).current.name;
+  git("checkout", "-qb", "topic");
+  commitFile(directory, "topic.txt", "topic work");
+  git("checkout", "-q", main);
+  commitFile(directory, "main.txt", "main work");
+
+  const branchOnly = await readCommits(directory, main, { allowed: new Set([main]), limit: 50 });
+  assert.equal(branchOnly.ok, true);
+  assert.equal(branchOnly.all, false);
+  assert.equal(branchOnly.commits.some((commit) => commit.subject === "topic work"), false);
+
+  const all = await readCommits(directory, "", { all: true, limit: 50 });
+  assert.equal(all.ok, true);
+  assert.equal(all.all, true);
+  const subjects = all.commits.map((commit) => commit.subject);
+  assert.ok(subjects.includes("topic work"));
+  assert.ok(subjects.includes("main work"));
+  const topic = all.commits.find((commit) => commit.subject === "topic work");
+  assert.equal(topic.parents.length, 1);
+  assert.equal(topic.parents[0].length, 40);
+});
+
+test("readCommits 的 all 模式包含没有被任何引用指向的分离头HEAD", async () => {
+  const directory = createRepository();
+  const git = (...args) => execFileSync("git", args, { cwd: directory, stdio: "ignore" });
+  git("checkout", "-qb", "topic");
+  commitFile(directory, "detached.txt", "detached work");
+  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: directory, encoding: "utf8" }).trim();
+  git("checkout", "-q", "--detach", sha);
+  git("branch", "-D", "topic");
+
+  const all = await readCommits(directory, "", { all: true, limit: 50 });
+  assert.equal(all.ok, true);
+  const subjects = all.commits.map((commit) => commit.subject);
+  assert.ok(subjects.includes("detached work"));
+  assert.ok(subjects.includes("initial"));
+});
+
+test("readCommits 的 all 模式在空仓库返回空列表", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "git-panel-empty-all-"));
+  temporaryRoots.push(directory);
+  execFileSync("git", ["init", "-q"], { cwd: directory, stdio: "ignore" });
+
+  const all = await readCommits(directory, "", { all: true });
+  assert.equal(all.ok, true);
+  assert.equal(all.all, true);
+  assert.deepEqual(all.commits, []);
+});
+
 test("createHandlers 的 branches 与 commits 路由映射错误码", async () => {
   const directory = createRepository();
   const session = { header: { cwd: directory } };
@@ -540,6 +592,13 @@ test("createHandlers 的 branches 与 commits 路由映射错误码", async () =
   assert.equal(ok.status, 200);
   assert.equal(ok.body.commits.length, 1);
   assert.equal(ok.body.commits[0].subject, "initial");
+  assert.equal(ok.body.all, false);
+
+  const all = await call("/git-panel/commits?session=session-1&scope=all");
+  assert.equal(all.status, 200);
+  assert.equal(all.body.all, true);
+  assert.equal(all.body.commits.length, 1);
+  assert.equal(all.body.commits[0].subject, "initial");
 
   const noSession = await call("/git-panel/branches?session=missing");
   assert.equal(noSession.status, 404);

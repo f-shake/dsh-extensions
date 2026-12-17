@@ -480,7 +480,8 @@ export function parseLog(stdout) {
       shortSha: shortSha === "" ? sha.slice(0, 7) : shortSha,
       author: clampLine(author, 60),
       time: Number.isFinite(seconds) ? seconds : 0,
-      parents: parents === "" ? [] : parents.split(" ").filter(Boolean).map((item) => item.slice(0, 7)),
+      // 图形布局要按完整 hash 连父子；展示层自己截短，不再在这里丢掉信息。
+      parents: parents === "" ? [] : parents.split(" ").filter(Boolean),
       refs: refs === "" ? [] : refs.split(", ").filter(Boolean),
       subject: clampLine(subject),
       body: body.length > MAX_BODY_CHARS ? `${body.slice(0, MAX_BODY_CHARS)}…` : body,
@@ -817,22 +818,23 @@ async function branchRefs(root) {
 }
 
 /**
- * 读取一个分支（或分离头 `HEAD`）的提交历史。
+ * 读取一个分支（或分离头 `HEAD`）的提交历史，也可以读全部引用的历史。
  *
  * `branch` 必须命中白名单或是字面量 `HEAD`，避免把参数拼成任意 revision 表达式。
  * @param {string} root - 仓库根。
  * @param {string} branch - 分支名或 `HEAD`。
- * @param {{allowed?: Set<string>, limit?: number, skip?: number}} [options] - 白名单与分页。
+ * @param {{allowed?: Set<string>, limit?: number, skip?: number, all?: boolean}} [options] - 白名单、分页与范围。
  * @returns {Promise<object>} 提交快照。
  */
 export async function readCommits(root, branch, options = {}) {
   const allowed = options.allowed instanceof Set ? options.allowed : undefined;
-  if (allowed !== undefined && branch !== "HEAD" && !allowed.has(branch)) {
+  const all = options.all === true;
+  if (!all && allowed !== undefined && branch !== "HEAD" && !allowed.has(branch)) {
     return { ok: false, error: "unknown-branch" };
   }
   const limit = clampInt(options.limit ?? LOG_PAGE_DEFAULT, 1, LOG_PAGE_MAX, LOG_PAGE_DEFAULT);
   const skip = clampInt(options.skip ?? 0, 0, MAX_LOG_SKIP, 0);
-  const result = await runGit(root, [
+  const args = [
     "log",
     `--format=${LOG_FORMAT}`,
     "-n",
@@ -840,9 +842,13 @@ export async function readCommits(root, branch, options = {}) {
     "--skip",
     String(skip),
     "--no-color",
-    branch,
-    "--",
-  ]);
+    // 图形布局要求父提交一定排在子提交后面，否则跨页时分支线会接错。
+    "--topo-order",
+  ];
+  if (all) args.push("--all");
+  else args.push(branch);
+  args.push("--");
+  const result = await runGit(root, args);
   if (!result.ok) {
     return {
       ok: false,
@@ -851,7 +857,7 @@ export async function readCommits(root, branch, options = {}) {
     };
   }
   const commits = parseLog(result.stdout);
-  return { ok: true, branch, skip, limit, commits, hasMore: commits.length === limit };
+  return { ok: true, branch, skip, limit, all, commits, hasMore: commits.length === limit };
 }
 
 /**
@@ -1099,16 +1105,23 @@ export function createHandlers({ ctx }) {
         }
         if (url.pathname === `${ROUTE_PREFIX}/commits`) {
           const branch = (url.searchParams.get("branch") ?? "").trim();
-          if (branch === "") return sendError(res, 400, "missing-branch");
-          if (branch.startsWith("-") || BRANCH_FORBIDDEN.test(branch)) {
-            return sendError(res, 400, "invalid-branch");
+          const all = (url.searchParams.get("scope") ?? "").trim() === "all";
+          if (!all) {
+            if (branch === "") return sendError(res, 400, "missing-branch");
+            if (branch.startsWith("-") || BRANCH_FORBIDDEN.test(branch)) {
+              return sendError(res, 400, "invalid-branch");
+            }
           }
           const target = await targetRoot(cwd, repo);
           if (target.root === undefined) return sendError(res, target.status, target.error);
-          const allowed = await branchRefs(target.root);
-          if (allowed === undefined) return sendError(res, 500, "git-failed");
+          let allowed;
+          if (!all) {
+            allowed = await branchRefs(target.root);
+            if (allowed === undefined) return sendError(res, 500, "git-failed");
+          }
           const commits = await readCommits(target.root, branch, {
             allowed,
+            all,
             limit: url.searchParams.get("limit") ?? undefined,
             skip: url.searchParams.get("skip") ?? undefined,
           });
@@ -1120,17 +1133,9 @@ export function createHandlers({ ctx }) {
         if (url.pathname === `${ROUTE_PREFIX}/diff`) {
           const filePath = url.searchParams.get("path") ?? "";
           if (!isSafeRelative(filePath)) return sendError(res, 400, "invalid-path");
-          let root;
-          if (repo === undefined) {
-            const discovered = await discoverRepository(cwd);
-            if (!discovered.isRepo) return sendError(res, 404, "not-a-repository");
-            root = discovered.root;
-          } else {
-            const selected = resolveInside(cwd, repo);
-            if (selected === undefined) return sendError(res, 400, "invalid-repo");
-            if (!isGitRepository(selected)) return sendError(res, 404, "not-a-repository");
-            root = selected;
-          }
+          const target = await targetRoot(cwd, repo);
+          if (target.root === undefined) return sendError(res, target.status, target.error);
+          const root = target.root;
           const options = {
             staged: url.searchParams.get("staged") === "1",
             untracked: url.searchParams.get("untracked") === "1",

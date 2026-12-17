@@ -12,13 +12,23 @@ window.__ModuleLoader__.load({
     const STYLE_ID = 'git-panel';
     /** 面板可见时的自动刷新间隔。 */
     const POLL_MS = 10_000;
-    /** 两个视图：改动与历史。 */
+    /** 面板里的两个视图：改动与历史。 */
     const VIEW_CHANGES = 'changes';
     const VIEW_HISTORY = 'history';
     /** 提交列表每页条数，与宿主的默认页保持一致。 */
     const PAGE_SIZE = 50;
     /** 提交列表最多加载到多少条，避免把整段历史读进面板。 */
     const MAX_COMMITS = 500;
+    /** 「全部分支」在客户端里的哨兵值，不是 Git 分支名。 */
+    const ALL_BRANCHES = '*';
+    /** 分支数量不超过这个值时，历史页签默认并排显示全部分支。 */
+    const GRAPH_ALL_BRANCH_LIMIT = 10;
+    /** 图形列的总宽上限与单条分支线的宽度范围。 */
+    const GRAPH_WIDTH_MAX = 132;
+    const GRAPH_LANE_MIN = 4;
+    const GRAPH_LANE_MAX = 12;
+    /** 分支线循环使用的颜色数量，需要和 CSS 里的 --gp-lane-* 对齐。 */
+    const GRAPH_LANE_COLORS = 7;
 
     /** 稳定错误码到中文的映射；Host 的 detail 另行显示。 */
     const ERROR_TEXT = {
@@ -482,6 +492,204 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 把父提交 hash 补全为当前页里的完整 hash。
+     * 旧宿主只回 7 位；翻页时靠前缀把子提交接到父提交，避免旧接口直接断线。
+     * @param {object[]} commits - 提交列表。
+     * @returns {object[]} 规范化后的提交。
+     */
+    function normalizeGraphCommits(commits) {
+      const list = Array.isArray(commits) ? commits : [];
+      const shas = list.map((commit) => commit.sha).filter((sha) => typeof sha === 'string');
+      const known = new Set(shas);
+      return list.map((commit) => {
+        const parents = Array.isArray(commit.parents) ? commit.parents : [];
+        return {
+          ...commit,
+          parents: parents.map((parent) => {
+            if (typeof parent !== 'string' || parent === '') return parent;
+            if (known.has(parent)) return parent;
+            if (parent.length >= 7) {
+              const match = shas.find((sha) => sha.startsWith(parent));
+              if (match !== undefined) return match;
+            }
+            return parent;
+          }),
+        };
+      });
+    }
+
+    /**
+     * 计算分支图的 lane 布局。
+     *
+     * 输入必须按“子提交在前、父提交在后”的拓扑顺序排列。每条 lane 记住自己
+     * 正等待的提交；遇到该提交时把线收进节点，再为它的父提交分出新 lane。
+     * 空槽位优先复用，且不做整体左移——整体左移会让所有穿行线在每一行都要拐弯。
+     * @param {object[]} rawCommits - 提交列表。
+     * @returns {{rows: object[], laneCount: number}} 每行的连线与全局 lane 数。
+     */
+    function layoutGraph(rawCommits) {
+      const commits = normalizeGraphCommits(rawCommits);
+      const rows = [];
+      let lanes = [];
+      let nextColor = 0;
+      let laneCount = 0;
+      const colorOf = (index) => index % GRAPH_LANE_COLORS;
+      const allocateLane = (state) => {
+        for (let index = 0; index < state.length; index += 1) {
+          if (state[index] === null) return index;
+        }
+        state.push(null);
+        return state.length - 1;
+      };
+      for (const commit of commits) {
+        const before = lanes;
+        const after = before.map((lane) => (lane === null ? null : { ...lane }));
+        const matches = [];
+        for (let index = 0; index < before.length; index += 1) {
+          if (before[index] !== null && before[index].sha === commit.sha) matches.push(index);
+        }
+        let nodeLane;
+        let nodeColor;
+        if (matches.length > 0) {
+          nodeLane = matches[0];
+          nodeColor = before[nodeLane].color;
+        } else {
+          nodeLane = allocateLane(after);
+          nodeColor = colorOf(nextColor);
+          nextColor += 1;
+        }
+        for (const index of matches) after[index] = null;
+        const incoming = matches.map((index) => ({ lane: index, color: before[index].color }));
+        const outgoing = [];
+        const parents = Array.isArray(commit.parents) ? commit.parents : [];
+        for (let index = 0; index < parents.length; index += 1) {
+          const parent = parents[index];
+          let target = after.findIndex((lane) => lane !== null && lane.sha === parent);
+          if (target === -1) {
+            if (index === 0) {
+              target = nodeLane;
+              after[target] = { sha: parent, color: nodeColor };
+            } else {
+              target = allocateLane(after);
+              const color = colorOf(nextColor);
+              nextColor += 1;
+              after[target] = { sha: parent, color };
+            }
+          }
+          outgoing.push({ lane: target, color: after[target].color });
+        }
+        const matched = new Set(matches);
+        const continuations = [];
+        for (let index = 0; index < before.length; index += 1) {
+          if (before[index] === null || matched.has(index) || after[index] === null) continue;
+          continuations.push({ lane: index, color: after[index].color });
+        }
+        const bottom = [];
+        for (let index = 0; index < after.length; index += 1) {
+          if (after[index] !== null) bottom.push({ lane: index, color: after[index].color });
+        }
+        laneCount = Math.max(laneCount, before.length, after.length, nodeLane + 1);
+        rows.push({
+          commit,
+          sha: commit.sha,
+          lane: nodeLane,
+          color: nodeColor,
+          isMerge: parents.length > 1,
+          incoming,
+          outgoing,
+          continuations,
+          bottom,
+        });
+        while (after.length > 0 && after[after.length - 1] === null) after.pop();
+        lanes = after;
+      }
+      return { rows, laneCount };
+    }
+
+    /**
+     * 第 index 条分支线使用的主题颜色。
+     * @param {number} index - 颜色下标。
+     * @returns {string} CSS 颜色。
+     */
+    function laneColor(index) {
+      const value = Number.isFinite(index) ? Math.trunc(index) : 0;
+      const wrapped = ((value % GRAPH_LANE_COLORS) + GRAPH_LANE_COLORS) % GRAPH_LANE_COLORS;
+      return `var(--gp-lane-${wrapped}, #3b82f6)`;
+    }
+
+    /**
+     * 按并行 lane 数选择单条分支线的舒适宽度。
+     * 图形列的总宽还会在 GraphView 里用 GRAPH_WIDTH_MAX 封顶。
+     * @param {number} count - lane 数。
+     * @returns {number} 单条 lane 的像素宽度。
+     */
+    function laneWidthFor(count) {
+      if (!Number.isFinite(count) || count <= 0) return GRAPH_LANE_MAX;
+      return Math.min(GRAPH_LANE_MAX, Math.max(GRAPH_LANE_MIN, Math.floor(GRAPH_WIDTH_MAX / count)));
+    }
+
+    /**
+     * 一行 SVG 里的连线路径，纵向坐标按 0 到 1 归一化。
+     * @param {number} fromLane - 起点 lane。
+     * @param {number} fromY - 起点纵向位置。
+     * @param {number} toLane - 终点 lane。
+     * @param {number} toY - 终点纵向位置。
+     * @returns {string} SVG path 的 d 属性。
+     */
+    function lanePath(fromLane, fromY, toLane, toY) {
+      const x1 = fromLane + 0.5;
+      const x2 = toLane + 0.5;
+      if (fromLane === toLane) return `M${x1} ${fromY}L${x2} ${toY}`;
+      const dy = toY - fromY;
+      return `M${x1} ${fromY}C${x1} ${fromY + dy * 0.45},${x2} ${toY - dy * 0.35},${x2} ${toY}`;
+    }
+
+    /**
+     * 把 `%D` 的引用列表拆成可着色的标签。
+     * @param {string[]} refs - 引用列表。
+     * @param {Map<string, string>} [branchKinds] - 分支名到 local / remote 的映射。
+     * @returns {Array<object>} 标签。
+     */
+    function parseRefs(refs, branchKinds) {
+      const kinds = branchKinds !== null && branchKinds !== undefined && typeof branchKinds.get === 'function' ? branchKinds : new Map();
+      const list = Array.isArray(refs) ? refs : [];
+      const labels = [];
+      for (const raw of list) {
+        if (typeof raw !== 'string' || raw === '') continue;
+        let name = raw;
+        let kind;
+        let current = false;
+        if (raw.startsWith('HEAD -> ')) {
+          name = raw.slice(8);
+          kind = kinds.get(name) ?? 'local';
+          current = true;
+        } else if (raw === 'HEAD') {
+          name = 'HEAD';
+          kind = 'head';
+          current = true;
+        } else if (raw.startsWith('tag: ')) {
+          name = raw.slice(5);
+          kind = 'tag';
+        } else if (kinds.has(raw)) {
+          kind = kinds.get(raw);
+        } else if (raw.startsWith('refs/remotes/')) {
+          name = raw.slice('refs/remotes/'.length);
+          kind = 'remote';
+        } else if (raw.startsWith('refs/heads/')) {
+          name = raw.slice('refs/heads/'.length);
+          kind = 'local';
+        } else if (raw.startsWith('refs/tags/')) {
+          name = raw.slice('refs/tags/'.length);
+          kind = 'tag';
+        } else {
+          kind = raw.includes('/') ? 'remote' : 'local';
+        }
+        labels.push({ key: `${kind}:${raw}`, label: name, kind, current, raw });
+      }
+      return labels;
+    }
+
+    /**
      * 改动 / 历史的分段控件。
      * @param {{view: string, onChange: Function}} props - 当前视图与切换回调。
      * @returns {object} 节点。
@@ -542,10 +750,36 @@ window.__ModuleLoader__.load({
         data === null
           ? []
           : [
+              {
+                id: 'scope',
+                title: '范围',
+                items: [{ kind: 'all', name: ALL_BRANCHES, label: '全部分支', time: null, current: false }],
+              },
+              ...(data.current?.detached === true
+                ? [
+                    {
+                      id: 'detached',
+                      title: '当前检出',
+                      items: [
+                        {
+                          kind: 'head',
+                          name: 'HEAD',
+                          label: data.current.sha ? `detached@${data.current.sha}` : 'detached HEAD',
+                          time: null,
+                          current: true,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
               { id: 'local', title: '本地分支', items: (data.branches ?? []).filter((item) => item.kind === 'local') },
               { id: 'remote', title: '远程分支', items: (data.branches ?? []).filter((item) => item.kind === 'remote') },
             ].filter((group) => group.items.length > 0);
-      const matchOf = (item) => keyword === '' || item.name.toLowerCase().includes(keyword);
+      const labelOf = (item) => item.label ?? item.name;
+      const matchOf = (item) =>
+        keyword === '' ||
+        labelOf(item).toLowerCase().includes(keyword) ||
+        item.name.toLowerCase().includes(keyword);
       const visible = [];
       for (const group of groups) {
         for (const item of group.items) {
@@ -600,7 +834,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'gp-picker-head' },
-          h('span', { className: 'gp-picker-title' }, '选择分支'),
+          h('span', { className: 'gp-picker-title' }, '选择分支范围'),
           h('button', { type: 'button', className: 'gp-text-btn', onClick: onClose }, '取消'),
         ),
         state.loading && data === null
@@ -654,14 +888,14 @@ window.__ModuleLoader__.load({
                                     .filter(Boolean)
                                     .join(' '),
                                   'aria-current': item.current === true ? 'true' : undefined,
-                                  title: item.name,
+                                  title: labelOf(item),
                                   onClick: () => onSelect(item.name),
                                   onMouseEnter: () => setActive(visible.indexOf(item)),
                                 },
                                 h(
                                   'span',
                                   { className: 'gp-branch-item-name' },
-                                  item.name,
+                                  labelOf(item),
                                   item.current === true
                                     ? h('span', { className: 'gp-branch-item-tag' }, '当前')
                                     : null,
@@ -669,7 +903,13 @@ window.__ModuleLoader__.load({
                                 h(
                                   'span',
                                   { className: 'gp-branch-item-meta' },
-                                  item.time === 0 ? '无提交' : relativeTime(item.time),
+                                  item.kind === 'all'
+                                    ? '并排显示'
+                                    : item.kind === 'head'
+                                      ? 'HEAD'
+                                      : item.time === 0
+                                        ? '无提交'
+                                        : relativeTime(item.time),
                                 ),
                               ),
                             ),
@@ -699,7 +939,7 @@ window.__ModuleLoader__.load({
         row('提交', commit.sha, true),
         row('作者', commit.author),
         row('时间', absoluteTime(commit.time)),
-        commit.parents.length === 0 ? null : row('父提交', commit.parents.join(' '), true),
+        commit.parents.length === 0 ? null : row('父提交', commit.parents.map((parent) => parent.slice(0, 7)).join(' '), true),
         commit.refs.length === 0 ? null : row('引用', commit.refs.join('、')),
         commit.body === '' ? null : h('pre', { className: 'gp-cd-body' }, commit.body),
         commit.bodyTruncated ? h('div', { className: 'gp-cd-note' }, '正文过长，已截断') : null,
@@ -707,37 +947,159 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 一条提交：可展开的摘要行。
-     * @param {{commit: object, expanded: boolean, onToggle: Function}} props - 属性。
+     * 分支图里的一条提交行：左边画线、右边放提交信息。
+     * @param {object} props - 布局行、提交与展开状态。
      * @returns {object} 节点。
      */
-    function CommitRow({ commit, expanded, onToggle }) {
+    function GraphRow({ row, commit, laneCount, laneWidth, branchKinds, expanded, onToggle }) {
+      const nodeSize = Math.min(9, Math.max(4, laneWidth * 0.72));
+      const refs = parseRefs(commit.refs, branchKinds);
+      const paths = [
+        ...row.incoming.map((edge, index) =>
+          h('path', {
+            key: `in-${index}`,
+            d: lanePath(edge.lane, 0, row.lane, 0.5),
+            stroke: laneColor(edge.color),
+            vectorEffect: 'non-scaling-stroke',
+          }),
+        ),
+        ...row.outgoing.map((edge, index) =>
+          h('path', {
+            key: `out-${index}`,
+            d: lanePath(row.lane, 0.5, edge.lane, 1),
+            stroke: laneColor(edge.color),
+            vectorEffect: 'non-scaling-stroke',
+          }),
+        ),
+        ...row.continuations.map((edge, index) =>
+          h('path', {
+            key: `stay-${index}`,
+            d: `M${edge.lane + 0.5} 0L${edge.lane + 0.5} 1`,
+            stroke: laneColor(edge.color),
+            vectorEffect: 'non-scaling-stroke',
+          }),
+        ),
+      ];
       return h(
         'div',
         { className: expanded ? 'gp-commit gp-commit-open' : 'gp-commit' },
         h(
-          'button',
-          {
-            type: 'button',
-            className: 'gp-commit-sum',
-            onClick: onToggle,
-            'aria-expanded': expanded,
-            title: `${commit.shortSha} ${commit.subject}`,
-          },
-          h('span', { className: 'gp-commit-sha' }, commit.shortSha),
+          'div',
+          { className: 'gp-commit-grid' },
           h(
-            'span',
-            { className: 'gp-commit-main' },
-            h('span', { className: 'gp-commit-subject' }, commit.subject),
-            h('span', { className: 'gp-commit-meta' }, `${commit.author} · ${relativeTime(commit.time)}`),
+            'div',
+            { className: 'gp-graph-cell', 'aria-hidden': 'true' },
+            h(
+              'svg',
+              {
+                className: 'gp-graph-svg',
+                viewBox: `0 0 ${laneCount} 1`,
+                preserveAspectRatio: 'none',
+              },
+              paths,
+            ),
+            h('span', {
+              className: row.isMerge ? 'gp-gnode gp-gnode-merge' : 'gp-gnode',
+              style: {
+                left: `${((row.lane + 0.5) / laneCount) * 100}%`,
+                width: nodeSize,
+                height: nodeSize,
+                '--gp-node-color': laneColor(row.color),
+              },
+            }),
           ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'gp-commit-sum',
+              onClick: onToggle,
+              'aria-expanded': expanded,
+              title: `${commit.shortSha} ${commit.subject}`,
+            },
+            h(
+              'span',
+              { className: 'gp-commit-main' },
+              refs.length === 0
+                ? null
+                : h(
+                    'span',
+                    { className: 'gp-refs' },
+                    refs.map((ref) =>
+                      h(
+                        'span',
+                        {
+                          key: ref.key,
+                          className: `gp-ref gp-ref-${ref.kind}${ref.current ? ' gp-ref-current' : ''}`,
+                          title: ref.raw,
+                        },
+                        ref.label,
+                      ),
+                    ),
+                  ),
+              h('span', { className: 'gp-commit-subject' }, commit.subject),
+              h('span', { className: 'gp-commit-meta' }, `${commit.shortSha} · ${commit.author} · ${relativeTime(commit.time)}`),
+            ),
+          ),
+          expanded
+            ? h(
+                'div',
+                { className: 'gp-graph-more', 'aria-hidden': 'true' },
+                h(
+                  'svg',
+                  {
+                    className: 'gp-graph-svg',
+                    viewBox: `0 0 ${laneCount} 1`,
+                    preserveAspectRatio: 'none',
+                  },
+                  row.bottom.map((lane, index) =>
+                    h('path', {
+                      key: `more-${index}`,
+                      d: `M${lane.lane + 0.5} 0L${lane.lane + 0.5} 1`,
+                      stroke: laneColor(lane.color),
+                      vectorEffect: 'non-scaling-stroke',
+                    }),
+                  ),
+                ),
+              )
+            : null,
+          expanded ? h('div', { className: 'gp-graph-detail' }, h(CommitDetail, { commit })) : null,
         ),
-        expanded ? h(CommitDetail, { commit }) : null,
       );
     }
 
     /**
-     * 历史视图：当前分支、提交列表与加载更多。
+     * 分支图列表：在已加载的提交上计算一次布局，再逐行渲染。
+     * @param {object} props - 提交快照与展开回调。
+     * @returns {object | null} 节点。
+     */
+    function GraphView({ commits, branchKinds, expandedSha, onExpand }) {
+      const items = commits.items;
+      if (items.length === 0) return null;
+      const graph = layoutGraph(items);
+      const preferredWidth = laneWidthFor(graph.laneCount);
+      const graphWidth = Math.min(GRAPH_WIDTH_MAX, graph.laneCount * preferredWidth);
+      const laneWidth = graph.laneCount > 0 ? graphWidth / graph.laneCount : preferredWidth;
+      return h(
+        'div',
+        { className: 'gp-graph-list', style: { '--gp-graph-w': `${graphWidth}px` } },
+        graph.rows.map((row) =>
+          h(GraphRow, {
+            key: row.sha,
+            row,
+            commit: row.commit,
+            laneCount: graph.laneCount,
+            laneWidth,
+            branchKinds,
+            expanded: row.sha === expandedSha,
+            onToggle: () => onExpand(row.sha === expandedSha ? null : row.sha),
+          }),
+        ),
+      );
+    }
+
+    /**
+     * 历史视图：分支入口、带分支线的提交图与加载更多。
      * @param {object} props - 分支数据、提交分页与回调。
      * @returns {object} 节点。
      */
@@ -747,14 +1109,19 @@ window.__ModuleLoader__.load({
       const current = data?.current ?? null;
       const found = (data?.branches ?? []).find((item) => item.name === selected);
       const label =
-        current !== null && current.detached === true && selected === 'HEAD'
-          ? current.sha === ''
-            ? 'detached HEAD'
-            : `detached@${current.sha}`
-          : (found?.name ?? selected ?? '选择分支');
-      const note = found?.upstream === null || found?.upstream === undefined ? '' : `上游 ${found.upstream}`;
+        selected === ALL_BRANCHES
+          ? '全部分支'
+          : current !== null && current.detached === true && selected === 'HEAD'
+            ? current.sha === ''
+              ? 'detached HEAD'
+              : `detached@${current.sha}`
+            : (found?.name ?? selected ?? '选择分支');
+      const note =
+        selected === ALL_BRANCHES ? '所有分支、标签与当前HEAD' : found?.upstream ? `上游 ${found.upstream}` : '';
       const emptyRepo = data !== null && (data.branches ?? []).length === 0;
       const reachedCap = commits.items.length >= MAX_COMMITS;
+      const branchKinds = new Map();
+      for (const item of data?.branches ?? []) branchKinds.set(item.name, item.kind);
       return h(
         'div',
         { className: 'gp-history' },
@@ -775,7 +1142,7 @@ window.__ModuleLoader__.load({
               )
             : h(
                 'div',
-                { className: 'gp-history-scroll' },
+                { className: 'gp-history-scroll gp-graph-scroll' },
                 data?.truncated ? h('div', { className: 'gp-notice gp-notice-inline' }, '只列出前 200 个分支') : null,
                 state.error !== null && data !== null
                   ? h(
@@ -783,6 +1150,13 @@ window.__ModuleLoader__.load({
                       { className: 'gp-notice gp-notice-inline gp-notice-error' },
                       h('span', { className: 'gp-notice-text' }, errorText(state.error)),
                       h('button', { type: 'button', className: 'gp-text-btn', onClick: onRetry }, '重试'),
+                    )
+                  : null,
+                selected === ALL_BRANCHES && !commits.loading && commits.items.length > 0 && commits.all !== true
+                  ? h(
+                      'div',
+                      { className: 'gp-notice gp-notice-inline gp-notice-error' },
+                      '当前宿主版本不支持全部分支，暂时只显示当前HEAD',
                     )
                   : null,
                 commits.error !== null && commits.items.length > 0
@@ -801,15 +1175,16 @@ window.__ModuleLoader__.load({
                       h('button', { type: 'button', className: 'gp-text-btn', onClick: onRetry }, '重试'),
                     )
                   : commits.items.length === 0
-                    ? h('div', { className: 'gp-notice' }, commits.loading ? '读取提交…' : '这个分支还没有提交')
-                    : commits.items.map((commit) =>
-                        h(CommitRow, {
-                          key: commit.sha,
-                          commit,
-                          expanded: commit.sha === expandedSha,
-                          onToggle: () => onExpand(commit.sha === expandedSha ? null : commit.sha),
-                        }),
-                      ),
+                    ? h(
+                        'div',
+                        { className: 'gp-notice' },
+                        commits.loading || selected === null
+                          ? '读取提交…'
+                          : selected === ALL_BRANCHES
+                            ? '还没有提交'
+                            : '这个分支还没有提交',
+                      )
+                    : h(GraphView, { commits, branchKinds, expandedSha, onExpand }),
                 commits.items.length === 0
                   ? null
                   : reachedCap
@@ -831,9 +1206,7 @@ window.__ModuleLoader__.load({
                             )
                           : h('div', { className: 'gp-notice gp-notice-inline' }, '已经到底了'),
               ),
-        picker
-          ? h(BranchPicker, { state, filter, onFilter, selected, onSelect, onClose })
-          : null,
+        picker ? h(BranchPicker, { state, filter, onFilter, selected, onSelect, onClose }) : null,
       );
     }
 
@@ -1092,13 +1465,20 @@ window.__ModuleLoader__.load({
       const backRef = useRef(null);
       const visible = tab.visible;
 
-      // ── 历史视图的状态 ──
+      // ── 历史页签的分支与提交状态 ──
       const [view, setView] = useState(VIEW_CHANGES);
       const [branchPicker, setBranchPicker] = useState(false);
       const [branchFilter, setBranchFilter] = useState('');
       const [branchState, setBranchState] = useState({ loading: false, error: null, data: null });
       const [selectedBranch, setSelectedBranch] = useState(null);
-      const [commits, setCommits] = useState({ items: [], hasMore: false, loading: false, error: null, pageError: null });
+      const [commits, setCommits] = useState({
+        items: [],
+        hasMore: false,
+        loading: false,
+        error: null,
+        pageError: null,
+        all: false,
+      });
       // 分页游标不放 state：只有「加载更多」会写它，effect 读到即清零。这样刷新、
       // 切视图、切分支引起的重跑一律从第一页开始，不会把旧的那一页再追加一遍。
       const loadMoreSkip = useRef(0);
@@ -1160,13 +1540,11 @@ window.__ModuleLoader__.load({
         setRefresh((current) => current + 1);
       };
 
-      /** 历史视图是否可以开始取数。 */
-      const historyReady =
-        view === VIEW_HISTORY &&
-        visible !== false &&
-        snapshot !== null &&
-        snapshot.ok === true &&
-        snapshot.isRepo === true;
+      /** 面板可以读取分支数据。 */
+      const panelReady =
+        visible !== false && snapshot !== null && snapshot.ok === true && snapshot.isRepo === true;
+      /** 历史页签需要分支与提交数据；只在它可见时取。 */
+      const historyReady = view === VIEW_HISTORY && panelReady;
 
       /**
        * 选中一个分支：重置分页与展开项，焦点交还给分支入口。
@@ -1204,7 +1582,7 @@ window.__ModuleLoader__.load({
       // 切会话 / 切仓库：历史状态整体清空，避免显示上一个仓库的分支。
       useEffect(() => {
         setBranchState({ loading: false, error: null, data: null });
-        setCommits({ items: [], hasMore: false, loading: false, error: null, pageError: null });
+        setCommits({ items: [], hasMore: false, loading: false, error: null, pageError: null, all: false });
         setSelectedBranch(null);
         loadMoreSkip.current = 0;
         setExpandedSha(null);
@@ -1212,7 +1590,7 @@ window.__ModuleLoader__.load({
         setBranchFilter('');
       }, [sessionId, repo]);
 
-      // 分支列表：进历史视图、手动刷新、轮询 tick 都重拉；只有首次加载才显示 loading。
+      // 分支列表：进历史页签、手动刷新、轮询 tick 都重拉；只有首次加载才显示 loading。
       useEffect(() => {
         if (!historyReady) return undefined;
         const ticket = ++branchTicket.current;
@@ -1222,30 +1600,37 @@ window.__ModuleLoader__.load({
           loading: current.data === null,
           error: current.data === null ? null : current.error,
         }));
-        getJson(`/git-panel/branches?${query({ session: sessionId, repo: repo ?? '' })}`, controller.signal)
+        getJson(
+          `/git-panel/branches?${query({ session: sessionId, repo: repo ?? '' })}`,
+          controller.signal,
+        )
           .then((data) => {
             if (branchTicket.current !== ticket || controller.signal.aborted) return;
             setBranchState({ loading: false, error: null, data });
             setSelectedBranch((previous) => {
+              const branches = data.branches ?? [];
+              if (data.current === null && branches.length === 0) return null;
+              if (previous === ALL_BRANCHES) return previous;
               if (previous === 'HEAD' && data.current?.detached === true) return previous;
-              if (previous !== null && (data.branches ?? []).some((item) => item.name === previous)) return previous;
-              if (data.current === null) return null;
+              if (previous !== null && branches.some((item) => item.name === previous)) return previous;
+              if (data.current === null) return branches.length > 0 ? ALL_BRANCHES : null;
+              // 分支不多时历史页签默认并排展示，这正是它的用途；太多时退回当前分支免得一屏挤满线。
+              if (branches.length <= GRAPH_ALL_BRANCH_LIMIT) return ALL_BRANCHES;
               return data.current.detached ? 'HEAD' : data.current.name;
             });
           })
           .catch((failure) => {
             if (branchTicket.current !== ticket || controller.signal.aborted) return;
             setBranchState((current) => ({ ...current, loading: false, error: failure }));
-          });
+        });
         return () => controller.abort();
       }, [historyReady, sessionId, repo, refresh, tick]);
 
-      // 提交列表：切分支、手动刷新、加载更多都走这里；skip 为 0 时替换，否则追加。
+      // 提交历史：切分支、手动刷新、加载更多都走这里；skip 为 0 时替换，否则追加。
       useEffect(() => {
         if (!historyReady || selectedBranch === null) return undefined;
         const ticket = ++commitTicket.current;
         const controller = new AbortController();
-        // 读一次就清零：任何非「加载更多」的重跑都从第一页开始。
         const skip = loadMoreSkip.current;
         loadMoreSkip.current = 0;
         setCommits((current) => ({
@@ -1253,13 +1638,17 @@ window.__ModuleLoader__.load({
           loading: true,
           ...(skip === 0 ? { error: null, pageError: null } : {}),
         }));
+        const all = selectedBranch === ALL_BRANCHES;
         getJson(
           `/git-panel/commits?${query({
             session: sessionId,
             repo: repo ?? '',
-            branch: selectedBranch,
+            // 同时带 scope=all 和 HEAD：旧宿主不认 scope，会退化成当前 HEAD 而不是报错。
+            // 固定用 HEAD 而不是分支列表里的 current，避免分支列表刷新时这里还拿着上一轮的分支名。
+            branch: all ? 'HEAD' : selectedBranch,
             skip: skip === 0 ? '' : String(skip),
             limit: String(PAGE_SIZE),
+            scope: all ? 'all' : '',
           })}`,
           controller.signal,
         )
@@ -1271,6 +1660,7 @@ window.__ModuleLoader__.load({
               loading: false,
               error: null,
               pageError: null,
+              all: data.all === true,
             }));
           })
           .catch((failure) => {
@@ -1288,7 +1678,7 @@ window.__ModuleLoader__.load({
               error: skip === 0 ? failure : current.error,
               pageError: skip === 0 ? null : failure,
             }));
-          });
+        });
         return () => controller.abort();
       }, [historyReady, sessionId, repo, selectedBranch, refresh, pageNonce]);
 
@@ -1545,7 +1935,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         h(ViewSwitch, { view, onChange: setView }),
-        // 两个视图都保持挂载，只用 display 切换：卸载会丢掉改动列表的滚动位置（R1）。
+        // 两个视图都保持挂载，只用 display 切换：卸载会丢掉列表的滚动位置。
         h(
           'div',
           {
@@ -1606,7 +1996,7 @@ window.__ModuleLoader__.load({
     }
 
     const css = `
-[data-git-panel]{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-primary,#14181f);background:transparent}
+[data-git-panel]{display:flex;flex-direction:column;height:100%;min-height:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-primary,#14181f);background:transparent;--gp-lane-0:var(--dsw-alias-brand-primary,#4176f5);--gp-lane-1:var(--dsw-alias-state-success-primary,#2e7d32);--gp-lane-2:var(--dsw-alias-state-warn-primary,#b26a00);--gp-lane-3:var(--dsw-alias-state-done-primary,#7c3aed);--gp-lane-4:var(--dsw-alias-state-error-primary,#d33);--gp-lane-5:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 55%,var(--dsw-alias-brand-primary,#4176f5));--gp-lane-6:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 50%,var(--dsw-alias-state-warn-primary,#d97706))}
 [data-git-panel] *{box-sizing:border-box}
 [data-git-panel] .gp-head{display:flex;align-items:center;gap:8px;padding:8px 10px 6px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));flex:0 0 auto;min-width:0}
 [data-git-panel] .gp-head-main{flex:1;min-width:0}
@@ -1705,10 +2095,30 @@ window.__ModuleLoader__.load({
 [data-git-panel] .gp-commit-sum:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
 [data-git-panel] .gp-commit-sum:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4176f5);outline-offset:-2px}
 [data-git-panel] .gp-commit-open{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08))}
-[data-git-panel] .gp-commit-sha{padding-top:1px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;line-height:1.6;color:var(--dsw-alias-label-tertiary,#adb2b8)}
 [data-git-panel] .gp-commit-main{display:flex;flex-direction:column;gap:1px;min-width:0}
 [data-git-panel] .gp-commit-subject{font-size:12px;color:var(--dsw-alias-label-primary,#14181f);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 [data-git-panel] .gp-commit-meta{font-size:10px;color:var(--dsw-alias-label-tertiary,#adb2b8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-git-panel] .gp-graph-scroll{padding-top:1px}
+[data-git-panel] .gp-graph-list{display:flex;flex-direction:column}
+[data-git-panel] .gp-commit-grid{display:grid;grid-template-columns:var(--gp-graph-w,24px) minmax(0,1fr);align-items:stretch;border-radius:6px}
+[data-git-panel] .gp-graph-cell{grid-column:1;grid-row:1;position:relative;min-height:36px;pointer-events:none}
+[data-git-panel] .gp-graph-more{grid-column:1;grid-row:2;position:relative;min-height:0;pointer-events:none}
+[data-git-panel] .gp-graph-detail{grid-column:2;grid-row:2;min-width:0}
+[data-git-panel] .gp-graph-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;display:block}
+[data-git-panel] .gp-graph-svg path{fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+[data-git-panel] .gp-gnode{position:absolute;top:50%;transform:translate(-50%,-50%);display:block;border-radius:50%;background:var(--gp-node-color,#4176f5);border:2px solid transparent;z-index:1}
+[data-git-panel] .gp-gnode-merge{background:var(--dsw-alias-bg-base,#fff);border-color:var(--gp-node-color,#4176f5)}
+[data-git-panel] .gp-graph-list .gp-commit-sum{display:flex;flex-direction:column;align-items:stretch;gap:2px;padding:5px 6px 5px 4px;grid-column:2;grid-row:1}
+[data-git-panel] .gp-graph-list .gp-commit-sum:hover{background:transparent}
+[data-git-panel] .gp-graph-list .gp-commit-open .gp-commit-grid{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08))}
+[data-git-panel] .gp-graph-list .gp-commit-grid:has(.gp-commit-sum:hover){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
+[data-git-panel] .gp-graph-detail .gp-cd{margin:0 6px 6px 2px}
+[data-git-panel] .gp-refs{display:flex;flex-wrap:wrap;gap:3px;min-width:0}
+[data-git-panel] .gp-ref{display:inline-block;max-width:100%;padding:0 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.14));color:var(--dsw-alias-label-secondary,#5c6066);font-size:10px;line-height:1.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-git-panel] .gp-ref-remote{background:transparent;box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2,rgba(128,128,128,.25));color:var(--dsw-alias-label-tertiary,#adb2b8)}
+[data-git-panel] .gp-ref-tag{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b26a00) 12%,transparent);color:var(--dsw-alias-state-warn-primary,#b26a00)}
+[data-git-panel] .gp-ref-head{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4176f5) 13%,transparent);color:var(--dsw-alias-brand-primary,#4176f5)}
+[data-git-panel] .gp-ref-current{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#4176f5) 13%,transparent);color:var(--dsw-alias-brand-primary,#4176f5);font-weight:600}
 [data-git-panel] .gp-cd{display:flex;flex-direction:column;gap:3px;margin:0 6px 6px 30px;padding:6px 8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));border-radius:6px;background:var(--dsw-alias-bg-base,#fff)}
 [data-git-panel] .gp-cd-row{display:grid;grid-template-columns:40px minmax(0,1fr);gap:6px;min-width:0;font-size:11px}
 [data-git-panel] .gp-cd-label{color:var(--dsw-alias-label-tertiary,#adb2b8)}
@@ -1785,8 +2195,12 @@ window.__ModuleLoader__.load({
         GitBody,
         ViewSwitch,
         BranchPicker,
-        CommitRow,
         HistoryView,
+        GraphView,
+        GraphRow,
+        layoutGraph,
+        parseRefs,
+        laneWidthFor,
         relativeTime,
         absoluteTime,
       },
