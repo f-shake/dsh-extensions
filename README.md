@@ -7,11 +7,10 @@ dsh-extensions/
 ├── dsh-remote-android/        Android 客户端：远程访问 DSH 实例（Kotlin + Compose + WebView）
 ├── dsh-auth/                  DSH 公网访问网关：密码 + TOTP 双因子（Python / FastAPI）
 ├── dsh-host/                  本机实例的启动与接入：启动器、防火墙/portproxy、profile patch
-├── skills/                    技能源文件（同步到 ~/.dsh/skills 生效）：vibe coding 系列 + notify-mail + asr-repair + screenshot-triage + 720yun-panorama
+├── skills/                    技能源文件（同步到 ~/.dsh/skills 生效）：11 个技能
 ├── scripts/                   跨机同步用：技能同步（sync-skills.ps1）、更新检查（check-updates.ps1）
 └── plugins/                   DSH 客户端插件（Cordis bundle）
     ├── session-activity-order/ 侧栏排序：活跃工作区/会话自动置顶
-    ├── header-compact/        窄屏标题行收紧：计数文案换短写法、隐藏手机端无用的「在本地打开」
     ├── composer-focus/        输入框交互：点按钮不拉键盘、滑聊天区收键盘、切会话不自动弹键盘
     ├── swipe-sidebar/         窄屏手势：左半屏右滑开左抽屉、右半屏左滑开右侧栏、反向滑动收起
     ├── background-send/       插话即转后台：把前台命令转到后台，结果里说明是插话而非超时
@@ -27,7 +26,8 @@ dsh-extensions/
     └── .deprecated.*/         已停用的插件，代码保留备查，不装进 profile（见下文「已停用的插件」）
         ├── .deprecated.mobile-fit/          窄屏适配：被 0.2.2 官方折叠侧栏取代
         ├── .deprecated.mux-deflate/         宿主侧 WebSocket 压缩：官方默认开启
-        └── .deprecated.session-list-cache/  会话列表缓存：官方已优化列表加载，且它从启用起就标注「不要启用」
+        ├── .deprecated.session-list-cache/  会话列表缓存：官方已优化列表加载，且它从启用起就标注「不要启用」
+        └── .deprecated.header-compact/      标题栏压缩：2026-11-25 用户决定不再需要
 ```
 
 各部件是独立的交付物，各有自己的构建方式和部署位置，只是一起做版本管理。
@@ -106,10 +106,11 @@ pnpm pack
 | `.deprecated.mobile-fit` | 2026-11-06 | DSH 0.2.2 官方内置窄屏抽屉（<768 抽屉 + 遮罩，<1024 自动收起），行为与插件一致 |
 | `.deprecated.mux-deflate` | 2026-11-06 | 官方 `websocketCompression` 默认 `deflate`，插件从补丁变成多余，且会把用户关掉的压缩强行打开 |
 | `.deprecated.session-list-cache` | 2026-11-06 | 该插件从设计起就标注「不要启用」（rpcId/缓存一致性风险）；0.2.2 官方进一步优化了大量会话的列表加载，缓存收益归零 |
+| `.deprecated.header-compact` | 2026-11-25 | 用户决定不再需要。0.2.2 起官方标题栏溢出渐隐、保住按钮可点；本插件的文案缩写与「隐藏本地打开按钮」是相反的取舍，收益抵不上维护（此前 2026-11-06 停用过一次，当天因手机标题行效果恢复） |
 
-> `header-compact` 与 `composer-focus` 曾在同一天被停用，实测后当天恢复：
-> 官方的「溢出渐隐」在手机标题行上不如原插件的文案缩写干净；键盘方面官方只做了
-> 发送后收起，**点按钮不弹键盘**和**切会话不自动聚焦**两条仍然缺。
+> `header-compact` 在 2026-11-06 停用过一次、当天恢复：官方「溢出渐隐」在手机标题行上不如原插件的文案缩写干净；
+> 2026-11-25 用户决定不再需要，重新停用（见上表）。`composer-focus` 同期停用后恢复，至今在装：
+> 官方只做了「发送后收起」，**点按钮不弹键盘**和**切会话不自动聚焦**两条仍然缺。
 > 结论：官方覆盖 ≠ 等价覆盖，停用前必须实机验证，不能只看 release note。
 
 恢复步骤（以 mobile-fit 为例）：
@@ -156,7 +157,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 
 ## skills
 
-七个技能的源文件：
+十一个技能的源文件：
 
 - `vibe-coding`、`grilling`、`review-and-fix-cycle`：原来在 OneDrive 的独立仓库里，现并入本仓库统一版本管理
 - `notify-mail`：原只存在于 `~/.dsh/skills/`（无源仓库），已收进来当唯一源。正文里的路径仍写
@@ -171,6 +172,14 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
   识别图由子智能体分批跑，`triage.ps1` 默认 dry-run，只搬 `verdict=trash`。
 - `720yun-panorama`：从720yun作品页下载公开全景瓦片，拼六面后用本机krpano转成2:1全景原图
   （用户说的“1:2原图”）。带限速、退避与熔断，不绕过验证码；详见技能正文。
+- `anydrop`：把本地文件上传为免登录下载直链；上传密钥从环境变量或注册表读取，不写进技能目录。
+- `docsearch-search`：查询 `D:\工作内容` 语料的唯一入口，用于找文件、读正文、归纳和对比资料。
+- `docsearch-update`：更新或重建 `D:\工作内容` 的 docsearch 索引，检查索引状态和定时策略。
+- `monthly-work-folder-tidy`：整理月度工作目录并归档到 `D:\工作内容\其他业务资料`，负责改名、去重、
+  按正文改名和把接口文档移入回收站；**归档移动前必须先经用户确认**。
+
+`anydrop`、`docsearch-search`、`docsearch-update`、`monthly-work-folder-tidy` 原在
+`~/.dsh/skills/`，2026-12-16 并入本仓库，原位置改为目录联接。
 
 **按复制方式安装时**，本仓库是「源」、`~/.dsh/skills/` 是「副本」——改这里的文件不会自动生效，必须同步；本机现在装的是目录联接，改仓库即时生效（见下方注意）。
 
@@ -183,7 +192,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 脚本不碰不归本仓库管理的技能（同一目录下由各自项目维护的那些）；`~/.agents/skills/` 是另一个
 技能根，也不在它的扫描范围里。
 
-> 注意：本机这七个技能装的是**目录联接**（junction），不是副本。跑上面的脚本会先把联接删掉、
+> 注意：本机这十一个技能装的是**目录联接**（junction），不是副本。跑上面的脚本会先把联接删掉、
 > 再拷一份新副本——之后改仓库就不再生效。恢复：删掉 `~/.dsh/skills/<名>`，再用
 > `New-Item -ItemType Junction -Path "$env:USERPROFILE\.dsh\skills\<名>" -Target <仓库路径>` 重建。
 
@@ -194,7 +203,7 @@ dsh plugin --profile aa add dsh-mnemon@0.5.42   # 版本与子模块的 tag 保�
 几个约束（来自 DSH 的 skill 发现规则）：
 
 - **目录结构必须是 `skills/<name>/SKILL.md`**，发现深度只有一层，不支持嵌套 `**/SKILL.md`；bundle 内部的 `references/` 随意嵌套
-- 用**复制**或 **Windows 目录联接（junction）**：junction 已实测可被发现（本机七个技能即 junction）。真符号链接不要用——不同平台/版本的发现行为不一致，且没有收益
+- 用**复制**或 **Windows 目录联接（junction）**：junction 已实测可被发现（本机十一个技能即 junction）。真符号链接不要用——不同平台/版本的发现行为不一致，且没有收益
 - 必须**先删后拷**：直接覆盖会留下上一版已删除的文件
 - DSH 监视 `~/.dsh/skills/`，改完即生效；正文每次加载重读，不必重启
 

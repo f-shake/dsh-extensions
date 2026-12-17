@@ -58,7 +58,7 @@ node C:\Running\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js plugin --profile aa
 三个 POST 只收 `application/json`（跨站表单发不出这个头，等于一道简易 CSRF 闸），
 缺 `session` 一律 400 `missing-session`，请求体不是对象则 400 `bad-body`。
 
-客户端每 1 秒轮询一次。不做会话事件订阅，是因为外部客户端插件没有公开的事件订阅口；不做自定义投影，是因为外部插件不能写自定义会话事件。
+客户端每5秒轮询一次。不做会话事件订阅，是因为外部客户端插件没有公开的事件订阅口；不做自定义投影，是因为外部插件不能写自定义会话事件。
 
 ## 已知限制
 
